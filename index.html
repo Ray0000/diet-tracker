@@ -108,6 +108,22 @@
     padding-bottom:calc(16px + var(--safe-b));max-height:86vh;overflow:auto;}
   .modal h3{margin:0 0 10px;font-size:16px;text-align:center;}
   .close-x{float:right;color:var(--sub);font-size:20px;cursor:pointer;}
+  /* 扫码增强：取景框 / 扫描线 / 状态 / 动作按钮（新增，不影响原有样式） */
+  .scan-box{position:relative;border-radius:10px;overflow:hidden;background:#000;margin-top:4px}
+  .scan-box video{width:100%;display:block;max-height:42vh;object-fit:cover}
+  .scan-box .ph{height:150px;display:flex;align-items:center;justify-content:center;color:#888;font-size:12px;text-align:center;padding:0 16px}
+  .scan-frame{position:absolute;left:12%;right:12%;top:18%;bottom:18%;border:2px solid rgba(255,255,255,.85);border-radius:8px;pointer-events:none}
+  .scan-frame:after{content:"";position:absolute;left:0;right:0;top:0;height:2px;background:var(--green);box-shadow:0 0 8px var(--green);animation:scanMove 2.2s linear infinite}
+  @keyframes scanMove{0%{top:0}100%{top:100%}}
+  .scan-corner{position:absolute;width:18px;height:18px;border-color:var(--green);border-style:solid;pointer-events:none}
+  .scan-frame .c1{left:-2px;top:-2px;border-width:3px 0 0 3px}
+  .scan-frame .c2{right:-2px;top:-2px;border-width:3px 3px 0 0}
+  .scan-frame .c3{left:-2px;bottom:-2px;border-width:0 0 3px 3px}
+  .scan-frame .c4{right:-2px;bottom:-2px;border-width:0 3px 3px 0}
+  .scan-status{font-size:12px;color:var(--sub);text-align:center;margin:8px 0 4px}
+  .scan-actions{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:8px}
+  .scan-actions button{border:1px solid var(--line);background:#fff;color:var(--text);border-radius:10px;padding:9px 4px;font-size:12px;cursor:pointer;font-family:inherit}
+  .scan-result{background:#fafafa;border-radius:10px;padding:10px;word-break:break-all;font-size:13px;margin:8px 0}
 </style>
 </head>
 <body>
@@ -525,52 +541,310 @@ function confirmAdd(){
   save(); closeModal(); renderToday(); toast("已加入"+MEAL_NAMES[_curMeal]);
 }
 
-/* ============ 扫码 / 拍照 / 语音 ============ */
-var _scanRunning=false;
+/* ============ 扫码：一维条码 + 二维码（iOS Safari 兼容） ============ */
+var _scanRunning=false, _scanHit=false, _scanStream=null, _scanTimer=null;
+var _lastScanCode="", _lastScanUrl="";
+var ZXING_CDNS=[
+  "https://unpkg.com/@zxing/library@0.21.3/umd/index.min.js",
+  "https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js",
+  "https://fastly.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"
+];
+var _zxLoading=false, _zxWaiters=[];
+
 function openCamera(mode){
   if(mode==="barcode"){ scanBarcode(); }
   else { photoPicker(); }
 }
 function stopScanTracks(){
   _scanRunning=false;
+  if(_scanTimer){ clearTimeout(_scanTimer); _scanTimer=null; }
   var v=document.getElementById("scanVideo");
-  if(v&&v.srcObject){ v.srcObject.getTracks().forEach(function(t){ t.stop(); }); v.srcObject=null; }
+  if(v&&v.srcObject){ try{ v.srcObject.getTracks().forEach(function(t){ t.stop(); }); }catch(e){} v.srcObject=null; }
+  if(_scanStream){ try{ _scanStream.getTracks().forEach(function(t){ t.stop(); }); }catch(e){} _scanStream=null; }
 }
 function stopScan(){ stopScanTracks(); closeModal(); }
-function scanBarcode(){
-  if(!window.BarcodeDetector){ toast("当前环境不支持扫码，请用手动输入条码"); manualBarcode(); return; }
-  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){ toast("无法访问相机，请用手动输入条码"); manualBarcode(); return; }
-  var det=new BarcodeDetector({formats:["ean_13","upc_a","code_128","qr_code"]});
-  navigator.mediaDevices.getUserMedia({video:{facingMode:"environment"}}).then(function(stream){
-    showModal('<span class="close-x" onclick="stopScan()">✕</span><h3>扫码</h3><video id="scanVideo" playsinline muted autoplay style="width:100%;border-radius:10px;background:#000;display:block"></video><div class="hint">将条码对准取景框</div>');
-    var vid=document.getElementById("scanVideo");
-    if(!vid){ stream.getTracks().forEach(function(t){t.stop();}); return; }
-    vid.srcObject=stream;
-    vid.play()["catch"](function(){});
-    _scanRunning=true;
-    (function loop(){
-      if(!_scanRunning || !document.getElementById("scanVideo")) return;
-      det.detect(vid).then(function(codes){
+function setScanStatus(t){ var el=document.getElementById("scanStatus"); if(el) el.textContent=t; }
+
+function openScanModal(){
+  showModal(
+    '<span class="close-x" onclick="stopScan()">✕</span><h3>扫码</h3>'+
+    '<div class="scan-box">'+
+      '<video id="scanVideo" playsinline muted autoplay style="display:none"></video>'+
+      '<div class="ph" id="scanPlaceholder">正在启动相机…<br>若未弹出授权，可直接使用下方按钮</div>'+
+      '<div class="scan-frame"><i class="scan-corner c1"></i><i class="scan-corner c2"></i><i class="scan-corner c3"></i><i class="scan-corner c4"></i></div>'+
+    '</div>'+
+    '<div class="scan-status" id="scanStatus">把包装上的条形码或二维码放进框内</div>'+
+    '<div class="scan-actions">'+
+      '<button onclick="scanImagePick(\'camera\')">📷 拍照识别</button>'+
+      '<button onclick="scanImagePick(\'album\')">🖼 相册选图</button>'+
+      '<button onclick="stopScanTracks();manualBarcode()">⌨ 手动输入</button>'+
+    '</div>'+
+    '<div class="hint">支持 EAN-13 / EAN-8 / UPC-A / Code 128 等<b>条形码</b>，以及 QR / Data Matrix 等<b>二维码</b>。<br>iPhone Safari 首次需允许相机；实时识别需联网加载解码组件。扫码查营养走 Open Food Facts，无需 AI 密钥。</div>'
+  );
+}
+
+/* 优先用浏览器原生 BarcodeDetector（Android/Chrome 等），iOS Safari 走 ZXing 抓帧 */
+function makeNativeDetector(){
+  if(!window.BarcodeDetector) return Promise.resolve(null);
+  var want=["ean_13","ean_8","upc_a","upc_e","code_128","code_39","itf","codabar","qr_code","data_matrix","pdf417"];
+  var p = (typeof window.BarcodeDetector.getSupportedFormats==="function")
+        ? window.BarcodeDetector.getSupportedFormats()["catch"](function(){ return want; })
+        : Promise.resolve(want);
+  return p.then(function(sup){
+    var fmts=want.filter(function(f){ return !sup || sup.indexOf(f)>=0; });
+    if(!fmts.length) fmts=["ean_13","upc_a","qr_code"];
+    try{ return new BarcodeDetector({formats:fmts}); }catch(e){ return null; }
+  })["catch"](function(){ return null; });
+}
+function loadZXing(ok,fail){
+  if(window.ZXing && (window.ZXing.BrowserMultiFormatReader||window.ZXing.BrowserCodeReader)) return ok(window.ZXing);
+  if(_zxLoading){ _zxWaiters.push([ok,fail]); return; }
+  _zxLoading=true; _zxWaiters.push([ok,fail]);
+  var i=0;
+  (function tryNext(){
+    if(i>=ZXING_CDNS.length){
+      _zxLoading=false;
+      var w=_zxWaiters.slice(); _zxWaiters=[];
+      w.forEach(function(p){ p[1](); });
+      return;
+    }
+    var s=document.createElement("script");
+    s.src=ZXING_CDNS[i++]; s.async=true;
+    s.onload=function(){
+      if(window.ZXing && (window.ZXing.BrowserMultiFormatReader||window.ZXing.BrowserCodeReader)){
+        _zxLoading=false;
+        var w=_zxWaiters.slice(); _zxWaiters=[];
+        w.forEach(function(p){ p[0](window.ZXing); });
+      } else { tryNext(); }
+    };
+    s.onerror=function(){ if(s.parentNode) s.parentNode.removeChild(s); tryNext(); };
+    document.head.appendChild(s);
+  })();
+}
+function makeZXReader(ZX){
+  var R=ZX.BrowserMultiFormatReader||ZX.BrowserCodeReader;
+  if(!R) return null;
+  try{
+    var hints=new Map();
+    if(ZX.DecodeHintType && ZX.BarcodeFormat){
+      var BF=ZX.BarcodeFormat, list=[];
+      ["EAN_13","EAN_8","UPC_A","UPC_E","CODE_128","CODE_39","ITF","CODABAR","QR_CODE","DATA_MATRIX","PDF_417"].forEach(function(k){
+        if(BF[k]!==undefined) list.push(BF[k]);
+      });
+      if(list.length) hints.set(ZX.DecodeHintType.POSSIBLE_FORMATS,list);
+      if(ZX.DecodeHintType.TRY_HARDER!==undefined) hints.set(ZX.DecodeHintType.TRY_HARDER,true);
+    }
+    return new R(hints);
+  }catch(e){ try{ return new R(); }catch(e2){ return null; } }
+}
+function fmtName(f){
+  if(typeof f==="number"){
+    try{
+      var BF=window.ZXing&&window.ZXing.BarcodeFormat;
+      if(BF){ for(var k in BF){ if(BF[k]===f) return k; } }
+    }catch(e){}
+  }
+  return String(f||"");
+}
+function startDecoding(v){
+  makeNativeDetector().then(function(det){
+    if(!_scanRunning) return;
+    if(det){
+      setScanStatus("实时识别中…");
+      (function nativeLoop(){
+        if(!_scanRunning || !document.getElementById("scanVideo")) return;
+        det.detect(v).then(function(codes){
+          if(!_scanRunning) return;
+          if(codes&&codes.length){ onBarcodeFound(codes[0].rawValue,String(codes[0].format||"")); }
+          else { _scanTimer=setTimeout(nativeLoop,180); }
+        })["catch"](function(){ if(_scanRunning) _scanTimer=setTimeout(nativeLoop,300); });
+      })();
+    } else {
+      setScanStatus("正在加载解码组件…");
+      loadZXing(function(ZX){
         if(!_scanRunning) return;
-        if(codes&&codes.length){ var code=codes[0].rawValue; stopScan(); lookupBarcode(code); }
-        else { requestAnimationFrame(loop); }
-      })["catch"](function(){ if(_scanRunning) requestAnimationFrame(loop); });
-    })();
-  })["catch"](function(){ toast("无法打开相机，改用手动输入"); manualBarcode(); });
+        var reader=makeZXReader(ZX);
+        if(!reader){ setScanStatus("解码组件初始化失败，请点「拍照识别」或「相册选图」"); return; }
+        setScanStatus("实时识别中…");
+        var canvas=document.createElement("canvas");
+        (function zxLoop(){
+          if(!_scanRunning || !document.getElementById("scanVideo")) return;
+          _scanTimer=setTimeout(function(){
+            if(!_scanRunning) return;
+            if(v.readyState>=2 && v.videoWidth){
+              decodeCanvas(reader,v,canvas).then(function(res){
+                if(!_scanRunning) return;
+                if(res) onBarcodeFound(res.text,res.format); else zxLoop();
+              })["catch"](zxLoop);
+            } else { zxLoop(); }
+          },280);
+        })();
+      },function(){
+        if(_scanRunning) setScanStatus("实时识别不可用，请点「拍照识别」/「相册选图」，或手动输入条码");
+      });
+    }
+  });
+}
+function decodeCanvas(reader,v,canvas){
+  var w=Math.min(v.videoWidth||640,960);
+  var h=Math.round(w*(v.videoHeight||480)/(v.videoWidth||640));
+  canvas.width=w; canvas.height=h;
+  try{ canvas.getContext("2d").drawImage(v,0,0,w,h); }catch(e){ return Promise.resolve(null); }
+  var img=new Image();
+  return new Promise(function(resolve){
+    img.onload=function(){
+      var p;
+      try{ p=reader.decodeFromImageElement(img); }catch(e){ return resolve(null); }
+      Promise.resolve(p).then(function(r){
+        if(r&&r.getText) resolve({text:r.getText(),format:fmtName(r.getBarcodeFormat?r.getBarcodeFormat():0)});
+        else resolve(null);
+      })["catch"](function(){ resolve(null); });
+    };
+    img.onerror=function(){ resolve(null); };
+    try{ img.src=canvas.toDataURL("image/jpeg",0.85); }catch(e){ resolve(null); }
+  });
+}
+
+function scanBarcode(){
+  stopScanTracks();
+  openScanModal();
+  _scanRunning=true; _scanHit=false;
+  if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
+    setScanStatus("当前环境不支持实时取景，请用「拍照识别」或「相册选图」");
+    return;
+  }
+  navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:"environment"}},audio:false})
+    .then(function(stream){
+      if(!_scanRunning){ stream.getTracks().forEach(function(t){ t.stop(); }); return; }
+      _scanStream=stream;
+      var v=document.getElementById("scanVideo"), ph=document.getElementById("scanPlaceholder");
+      if(!v){ stream.getTracks().forEach(function(t){ t.stop(); }); return; }
+      if(ph) ph.style.display="none";
+      v.style.display="block";
+      v.srcObject=stream;
+      var pp=v.play(); if(pp&&pp["catch"]) pp["catch"](function(){});
+      setScanStatus("把包装上的条形码或二维码放进框内");
+      startDecoding(v);
+    })["catch"](function(){
+      if(_scanRunning) setScanStatus("未获得相机权限：直接点「拍照识别」/「相册选图」也能扫，或手动输入条码");
+    });
+}
+
+/* 拍照 / 相册：静态图解码，iOS Safari 最稳，不依赖 getUserMedia */
+function scanImagePick(kind){
+  var inp=document.createElement("input");
+  inp.type="file"; inp.accept="image/*";
+  if(kind==="camera") inp.setAttribute("capture","environment");
+  inp.style.cssText="position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;";
+  inp.onchange=function(){
+    var file=inp.files&&inp.files[0];
+    if(!file) return;
+    setScanStatus("正在识别图片…");
+    toast("识别图片中…");
+    var fr=new FileReader();
+    fr.onload=function(ev){
+      loadZXing(function(ZX){
+        var reader=makeZXReader(ZX);
+        if(!reader){ setScanStatus("解码组件初始化失败，请重试或手动输入"); return; }
+        var img=new Image();
+        img.onload=function(){
+          var p;
+          try{ p=reader.decodeFromImageElement(img); }catch(e){ return scanImageFail(); }
+          Promise.resolve(p).then(function(r){
+            if(r&&r.getText) onBarcodeFound(r.getText(),fmtName(r.getBarcodeFormat?r.getBarcodeFormat():0));
+            else scanImageFail();
+          })["catch"](scanImageFail);
+        };
+        img.onerror=scanImageFail;
+        img.src=ev.target.result;
+      },function(){ setScanStatus("解码组件加载失败，请检查网络后重试，或用手动输入"); });
+    };
+    fr.onerror=scanImageFail;
+    fr.readAsDataURL(file);
+  };
+  document.body.appendChild(inp);
+  inp.click();
+  setTimeout(function(){ if(inp.parentNode) inp.parentNode.removeChild(inp); },120000);
+}
+function scanImageFail(){ setScanStatus("这张图没识别出码，请对准包装上的条形码/二维码拍清楚再试"); }
+
+/* 识别结果分流：数字条码查营养；二维码（网址/溯源码）给出内容，不强当条码 */
+function eanCheck(code){
+  if(!/^\d{8,14}$/.test(code)) return true;
+  var s=code.slice(0,-1), chk=parseInt(code.slice(-1),10), sum=0, w=3;
+  for(var i=s.length-1;i>=0;i--){ sum+=parseInt(s.charAt(i),10)*w; w=(w===3?1:3); }
+  return ((10-(sum%10))%10)===chk;
+}
+function onBarcodeFound(text,format){
+  if(_scanHit) return;
+  var raw=String(text||"").trim();
+  if(!raw){ setScanStatus("识别内容为空，请再试一次"); return; }
+  _scanHit=true;
+  stopScanTracks();
+  var fmt=String(format||"").toUpperCase().replace(/_/g,"-");
+  var isUrl=/^(https?:\/\/|www\.)/i.test(raw) || /^[a-z]+:\/\//i.test(raw);
+  var barcode="";
+  if(/^\d{8,14}$/.test(raw)) barcode=raw;   // 纯数字码 = 商品条码
+  else if(isUrl){
+    // 只在网址里找明确的条码参数或 12/13 位长码；不把 8 位日期/批号误当条码
+    var m1=raw.match(/(?:code|barcode|ean|upc|gtin|no)[=:/]([0-9]{8,14})/i);
+    var m2=raw.match(/(?:^|\D)(\d{13}|\d{12})(?:\D|$)/);
+    if(m1) barcode=m1[1];
+    else if(m2) barcode=m2[1];
+  }
+  if(barcode && !isUrl) showBarcodeConfirm(barcode,fmt,raw);
+  else showQRResult(raw,fmt,barcode);
+}
+function showBarcodeConfirm(code,fmt,raw){
+  _lastScanCode=code;
+  var ok=eanCheck(code);
+  showModal('<span class="close-x" onclick="closeModal()">✕</span><h3>识别到条形码</h3>'+
+    '<div class="scan-result"><b>'+escapeHtml(code)+'</b><br><span style="font-size:11px;color:var(--sub)">'+
+      escapeHtml(fmt||"商品条码")+(ok?" · 校验通过":" · 校验位不通过，可能识别有误")+'</span></div>'+
+    (raw!==code?'<div class="hint">原始内容：'+escapeHtml(raw.slice(0,90))+'</div>':'')+
+    '<button class="btn block" onclick="lookupBarcode(_lastScanCode)">查询营养数据</button>'+
+    '<button class="btn ghost block" style="margin-top:8px" onclick="scanBarcode()">重新扫</button>'+
+    '<div class="hint">数据来自 Open Food Facts，国内包装食品收录有限。</div>');
+}
+function showQRResult(raw,fmt,barcode){
+  _lastScanCode=barcode||"";
+  _lastScanUrl=/^www\./i.test(raw) ? "https://"+raw : raw;
+  var h='<span class="close-x" onclick="closeModal()">✕</span><h3>识别到二维码</h3>'+
+    '<div class="scan-result">'+escapeHtml(raw.length>180?raw.slice(0,180)+"…":raw)+'</div>'+
+    '<div class="hint">食品包装上的二维码通常是<b>溯源页 / 活动链接 / 防伪码</b>，不是商品条码，无法直接查营养数据。'+(fmt?'（'+escapeHtml(fmt)+'）':'')+'</div>';
+  if(barcode){
+    h+='<div class="hint">不过从中检测到疑似商品条码：<b>'+escapeHtml(barcode)+'</b></div>'+
+       '<button class="btn block" onclick="lookupBarcode(_lastScanCode)">按 '+escapeHtml(barcode)+' 查询营养</button>';
+  }
+  if(/^(https?:\/\/|www\.)/i.test(raw)){
+    h+='<button class="btn ghost block" style="margin-top:8px" onclick="window.open(_lastScanUrl,\'_blank\')">打开这个链接</button>';
+  }
+  h+='<button class="btn ghost block" style="margin-top:8px" onclick="scanBarcode()">重新扫</button>'+
+     '<button class="btn ghost block" style="margin-top:8px" onclick="manualBarcode()">手动输入条码</button>';
+  showModal(h);
+}
+function showBarcodeMiss(code,why){
+  _lastScanCode=code||"";
+  showModal('<span class="close-x" onclick="closeModal()">✕</span><h3>'+(why==="net"?"查询失败":"未收录该条码")+'</h3>'+
+    '<div class="scan-result">'+escapeHtml(code||"—")+'</div>'+
+    '<div class="hint">'+(why==="net"?"网络异常，请检查网络后重试。":"Open Food Facts 暂无此商品。")+
+      '可看包装上的「营养成分表」用搜索记录，或换一个条码再试。</div>'+
+    '<button class="btn ghost block" onclick="scanBarcode()">重新扫</button>'+
+    '<button class="btn ghost block" style="margin-top:8px" onclick="manualBarcode()">换个条码</button>');
 }
 function manualBarcode(){
   stopScanTracks();
   showModal('<span class="close-x" onclick="closeModal()">✕</span><h3>输入条码</h3>'+
-    '<input id="bcInput" placeholder="如 6923450601131" inputmode="numeric">'+
+    '<input id="bcInput" placeholder="包装上条形码下方那串数字，如 6901234567892" inputmode="numeric">'+
     '<button class="btn block" style="margin-top:10px" onclick="lookupBarcode(document.getElementById(\'bcInput\').value)">查询</button>'+
-    '<div class="hint">走 Open Food Facts 公共数据库，无需 AI 密钥。</div>');
+    '<button class="btn ghost block" style="margin-top:8px" onclick="scanBarcode()">返回扫码</button>'+
+    '<div class="hint">走 Open Food Facts 公共数据库，无需 AI 密钥。二维码内容（网址/溯源码）不适用此入口。</div>');
 }
 function lookupBarcode(code){
-  code=(code||"").trim();
+  code=String(code||"").trim();
   if(!code){ toast("请输入条码"); return; }
   stopScanTracks();
-  closeModal();
-  toast("查询中…");
+  toast("查询中… "+code);
   fetch("https://world.openfoodfacts.org/api/v0/product/"+encodeURIComponent(code)+".json")
     .then(function(r){ return r.ok ? r.json() : Promise.reject(new Error("HTTP "+r.status)); })
     .then(function(j){
@@ -580,13 +854,13 @@ function lookupBarcode(code){
         var kcal=num(nut["energy-kcal_100g"], num(nut.energy_kcal_100g,0));
         var c=num(nut.carbohydrates_100g,0), pr=num(nut.proteins_100g,0), f=num(nut.fat_100g,0);
         _pickTemp={n:n,g:100,c:c,p:pr,f:f,k:kcal,baseG:100};
-        _curMeal="lunch";
+        _curMeal=guessMeal();
         showModal('<span class="close-x" onclick="closeModal()">✕</span><h3>'+escapeHtml(n)+'</h3>'+
           '<label>份量（克）</label><div class="stepper"><button onclick="stepQtyBc(-10)">−</button><input id="gramInput" type="number" value="100"><button onclick="stepQtyBc(10)">+</button></div>'+
           '<div class="hint" id="kcalPreview">100g ≈ '+Math.round(kcal)+' kcal</div>'+
-          '<button class="btn block" onclick="confirmAddBc()">加入午餐</button>');
-      } else { toast("数据库未收录该条码，可用搜索或拍照"); }
-    })["catch"](function(){ toast("网络错误，改用搜索或手动输入"); });
+          '<button class="btn block" onclick="confirmAddBc()">加入'+MEAL_NAMES[_curMeal]+'</button>');
+      } else { showBarcodeMiss(code,"miss"); }
+    })["catch"](function(){ showBarcodeMiss(code,"net"); });
 }
 function stepQtyBc(d){
   var el=document.getElementById("gramInput"); if(!el||!_pickTemp) return;
