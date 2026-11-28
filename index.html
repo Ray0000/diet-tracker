@@ -124,6 +124,15 @@
   .scan-actions{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:8px}
   .scan-actions button{border:1px solid var(--line);background:#fff;color:var(--text);border-radius:10px;padding:9px 4px;font-size:12px;cursor:pointer;font-family:inherit}
   .scan-result{background:#fafafa;border-radius:10px;padding:10px;word-break:break-all;font-size:13px;margin:8px 0}
+  /* 扫码数据源 / 本地条码库（新增，不动原有样式） */
+  .scan-mini{display:flex;gap:8px;margin-top:8px}
+  .scan-mini button{flex:1;border:1px solid var(--line);background:#fff;color:var(--text);border-radius:10px;padding:8px 4px;font-size:11px;cursor:pointer;font-family:inherit}
+  .bc-src-badge{display:inline-block;font-size:10px;color:var(--green);background:#e8f8ef;border-radius:5px;padding:2px 6px;margin-left:4px}
+  .bc-lib-item{display:flex;justify-content:space-between;align-items:center;padding:9px 0;border-bottom:1px solid var(--line)}
+  .bc-lib-item .n{font-size:13px}
+  .bc-lib-item .d{font-size:11px;color:var(--sub);margin-top:2px}
+  .bc-lib-item .x{color:var(--sub);font-size:12px;cursor:pointer;padding:2px 6px}
+  .bc-tip{background:#fff8e6;border:1px solid #f2dfa8;color:#7a5b12;border-radius:10px;padding:10px;font-size:11px;line-height:1.55;margin:8px 0}
 </style>
 </head>
 <body>
@@ -550,6 +559,121 @@ var ZXING_CDNS=[
   "https://fastly.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"
 ];
 var _zxLoading=false, _zxWaiters=[];
+/* ---- 本地条码库 + 可选自定义数据源（只影响扫码查询） ---- */
+var BC_LIB_KEY="qingshiji_bclib_v1";
+var BC_SRC_KEY="qingshiji_bcsrc_v1";
+var _querySeq=0;
+function loadBcLib(){
+  try{ var d=localStorage.getItem(BC_LIB_KEY); if(d){ var o=JSON.parse(d); if(o&&typeof o==="object") return o; } }catch(e){}
+  return {};
+}
+function saveBcLib(o){ try{ localStorage.setItem(BC_LIB_KEY,JSON.stringify(o)); }catch(e){ toast("本地条码库保存失败，请检查存储空间"); } }
+function loadBcSrc(){
+  var base={enabled:false,url:"",header:""};
+  try{ var d=localStorage.getItem(BC_SRC_KEY); if(d){ var o=JSON.parse(d); return Object.assign(base,o||{}); } }catch(e){}
+  return base;
+}
+function saveBcSrc(o){ try{ localStorage.setItem(BC_SRC_KEY,JSON.stringify(o)); }catch(e){ toast("数据源配置保存失败"); } }
+function bcKey(s){ return String(s==null?"":s).trim(); }
+
+/* 带超时的 JSON 请求：国内访问 OFF 常超过 10 秒，必须能中断并明确反馈 */
+function fetchJSON(url,opt,ms){
+  opt=opt||{}; ms=ms||6500;
+  var ctrl=(typeof AbortController!=="undefined")?new AbortController():null;
+  var req=Object.assign({},opt, ctrl?{signal:ctrl.signal}:{});
+  var p=fetch(url,req).then(function(r){
+    if(!r.ok) throw new Error("HTTP "+r.status);
+    return r.json();
+  });
+  if(!ctrl) return p;
+  return new Promise(function(resolve,reject){
+    var done=false;
+    var timer=setTimeout(function(){
+      if(done) return;
+      done=true;
+      try{ ctrl.abort(); }catch(e){}
+      reject(new Error("TIMEOUT"));
+    },ms);
+    p.then(function(j){ if(done)return; done=true; clearTimeout(timer); resolve(j); },
+           function(e){ if(done)return; done=true; clearTimeout(timer); reject(e); });
+  });
+}
+function deepFind(o,keys,depth){
+  if(!o||typeof o!=="object"||depth>4) return undefined;
+  for(var i=0;i<keys.length;i++){
+    for(var k in o){
+      if(!Object.prototype.hasOwnProperty.call(o,k)) continue;
+      if(String(k).toLowerCase().replace(/[-_]/g,"")===keys[i]){
+        var v=o[k];
+        if(v!==null&&v!==undefined&&typeof v!=="object") return v;
+      }
+    }
+  }
+  for(var k2 in o){
+    if(!Object.prototype.hasOwnProperty.call(o,k2)) continue;
+    if(o[k2]&&typeof o[k2]==="object"){
+      var r=deepFind(o[k2],keys,depth+1);
+      if(r!==undefined&&r!==null&&r!=="") return r;
+    }
+  }
+  return undefined;
+}
+function kjToKcal(kj){ var v=num(kj,0); return v>100 ? v/4.184 : v; }
+/* 把任意来源的营养数据归一化成 {n,g,c,p,f,k}（g=默认整包克重，c/p/f/k 为每100g） */
+function normalizeProduct(o,code){
+  if(!o||typeof o!=="object") return null;
+  var n=deepFind(o,["productname","foodname","name","title","goodsname"],0);
+  var kc=deepFind(o,["energykcal100g","calories100g","kcal100g","calorie","calories","energykcal","kcal"],0);
+  var kj=deepFind(o,["energy100g","energykj100g","energykj","energy"],0);
+  var k=num(kc,0);
+  if(!k && kj) k=kjToKcal(kj);
+  var c=num(deepFind(o,["carbohydrates100g","carbohydrate100g","carb100g","carbohydrate","carb"],0),0);
+  var pr=num(deepFind(o,["proteins100g","protein100g","protein"],0),0);
+  var f=num(deepFind(o,["fat100g","fat","totalfat"],0),0);
+  var q=deepFind(o,["productquantity","quantity","netweight","servingquantity","spec"],0);
+  var g=100;
+  if(q){
+    var m=String(q).match(/(\d+(?:\.\d+)?)\s*(g|克|ml|毫升)/i);
+    if(m) g=Math.round(num(m[1],100));
+    else if(/^\d+(?:\.\d+)?$/.test(String(q).trim())) g=Math.round(num(q,100));
+  }
+  if(g<1||g>5000) g=100;
+  if(!n && !k && !c && !pr && !f) return null;
+  return {n:String(n||("条码"+code)).trim(),g:g,c:c,p:pr,f:f,k:Math.round(k*10)/10};
+}
+var OFF_ENDPOINTS=[
+  "https://world.openfoodfacts.org/api/v2/product/{code}.json",
+  "https://world.openfoodfacts.org/api/v0/product/{code}.json",
+  "https://cn.openfoodfacts.org/api/v0/product/{code}.json"
+];
+/* 逐个端点重试，区分「库里没有」和「网络不通/超时」 */
+function queryOFF(code,onProgress){
+  var netErr=0;
+  function step(i){
+    if(i>=OFF_ENDPOINTS.length) return Promise.resolve({prod:null,reason:netErr?"net":"miss"});
+    var url=OFF_ENDPOINTS[i].replace("{code}",encodeURIComponent(code));
+    if(onProgress) onProgress("正在查 Open Food Facts（"+(i+1)+"/"+OFF_ENDPOINTS.length+"）…");
+    return fetchJSON(url,null,6500).then(function(j){
+      var prod=(j&&j.product)?normalizeProduct(j.product,code):null;
+      if(prod && (prod.k||prod.c||prod.p||prod.f)) return {prod:prod,reason:"ok"};
+      return step(i+1);
+    },function(){ netErr++; return step(i+1); });
+  }
+  return step(0);
+}
+/* 自定义数据源：URL 里用 {code} 占位；请求头填 "名称: 值" */
+function queryCustomSource(code,src){
+  if(!src||!src.url) return Promise.resolve(null);
+  var url=String(src.url).replace(/\{code\}/g,encodeURIComponent(code));
+  var opt={method:"GET",headers:{}};
+  if(src.header){
+    var i=String(src.header).indexOf(":");
+    if(i>0) opt.headers[String(src.header).slice(0,i).trim()]=String(src.header).slice(i+1).trim();
+  }
+  return fetchJSON(url,opt,7000).then(function(j){
+    return normalizeProduct(j,code);
+  })["catch"](function(){ return null; });
+}
 
 function openCamera(mode){
   if(mode==="barcode"){ scanBarcode(); }
@@ -579,7 +703,12 @@ function openScanModal(){
       '<button onclick="scanImagePick(\'album\')">🖼 相册选图</button>'+
       '<button onclick="stopScanTracks();manualBarcode()">⌨ 手动输入</button>'+
     '</div>'+
-    '<div class="hint">支持 EAN-13 / EAN-8 / UPC-A / Code 128 等<b>条形码</b>，以及 QR / Data Matrix 等<b>二维码</b>。<br>iPhone Safari 首次需允许相机；实时识别需联网加载解码组件。扫码查营养走 Open Food Facts，无需 AI 密钥。</div>'
+    '<div class="scan-mini">'+
+      '<button onclick="stopScanTracks();showBcSrcSettings()">⚙ 数据源设置</button>'+
+      '<button onclick="stopScanTracks();showBcLib()">📦 我的条码库（'+Object.keys(loadBcLib()).length+'）</button>'+
+    '</div>'+
+    '<div class="bc-tip"><b>为什么薄荷能查到、这里查不到？</b><br>扫码只负责「读出码」，营养数据要另查商品库。薄荷用的是自建的国内食物库（150 万+ 条、含国产包装食品）；本网页默认查免费的 Open Food Facts，标记为中国的产品仅约 1600 条，国产零食/饮料大概率没有。查不到时点「照包装成分表补录」，保存后本机记住这个码，下次扫直接出数据。</div>'+
+    '<div class="hint">支持 EAN-13 / EAN-8 / UPC-A / Code 128 等<b>条形码</b>，以及 QR / Data Matrix 等<b>二维码</b>。<br>iPhone Safari 首次需允许相机；实时识别需联网加载解码组件。</div>'
   );
 }
 
@@ -795,27 +924,35 @@ function onBarcodeFound(text,format){
   if(barcode && !isUrl) showBarcodeConfirm(barcode,fmt,raw);
   else showQRResult(raw,fmt,barcode);
 }
+var _lastProd=null, _bcLibKeys=[], _lastScanBarcode="", _lastQueryCode="";
 function showBarcodeConfirm(code,fmt,raw){
-  _lastScanCode=code;
+  _lastScanCode=bcKey(code);
+  var hit=loadBcLib()[_lastScanCode];
+  if(hit){ toast("本地条码库命中"); showProductCard(hit,_lastScanCode,"本地条码库"); return; }
   var ok=eanCheck(code);
   showModal('<span class="close-x" onclick="closeModal()">✕</span><h3>识别到条形码</h3>'+
     '<div class="scan-result"><b>'+escapeHtml(code)+'</b><br><span style="font-size:11px;color:var(--sub)">'+
       escapeHtml(fmt||"商品条码")+(ok?" · 校验通过":" · 校验位不通过，可能识别有误")+'</span></div>'+
     (raw!==code?'<div class="hint">原始内容：'+escapeHtml(raw.slice(0,90))+'</div>':'')+
     '<button class="btn block" onclick="lookupBarcode(_lastScanCode)">查询营养数据</button>'+
+    '<button class="btn ghost block" style="margin-top:8px" onclick="showBcManualForm(_lastScanCode,null)">照包装成分表补录（记住这个码）</button>'+
     '<button class="btn ghost block" style="margin-top:8px" onclick="scanBarcode()">重新扫</button>'+
-    '<div class="hint">数据来自 Open Food Facts，国内包装食品收录有限。</div>');
+    '<div class="hint">默认查 Open Food Facts（国内商品收录很少）。查不到不是扫码失败，是库里没有 —— 补录一次，以后扫这个码直接出数据。</div>');
 }
 function showQRResult(raw,fmt,barcode){
-  _lastScanCode=barcode||"";
+  _lastScanCode=bcKey(raw);          // 二维码内容本身作为缓存键，下次扫同一个码能命中
+  _lastScanBarcode=bcKey(barcode||"");
   _lastScanUrl=/^www\./i.test(raw) ? "https://"+raw : raw;
+  var hit=loadBcLib()[_lastScanCode] || (barcode?loadBcLib()[bcKey(barcode)]:null);
+  if(hit){ toast("本地条码库命中"); showProductCard(hit,_lastScanCode,"本地条码库（已绑定二维码）"); return; }
   var h='<span class="close-x" onclick="closeModal()">✕</span><h3>识别到二维码</h3>'+
     '<div class="scan-result">'+escapeHtml(raw.length>180?raw.slice(0,180)+"…":raw)+'</div>'+
-    '<div class="hint">食品包装上的二维码通常是<b>溯源页 / 活动链接 / 防伪码</b>，不是商品条码，无法直接查营养数据。'+(fmt?'（'+escapeHtml(fmt)+'）':'')+'</div>';
+    '<div class="hint">食品包装上的二维码通常是<b>溯源页 / 活动链接 / 防伪码</b>，不是商品条码，任何 App 都拿它当不了条码查营养。'+(fmt?'（'+escapeHtml(fmt)+'）':'')+'</div>';
   if(barcode){
     h+='<div class="hint">不过从中检测到疑似商品条码：<b>'+escapeHtml(barcode)+'</b></div>'+
-       '<button class="btn block" onclick="lookupBarcode(_lastScanCode)">按 '+escapeHtml(barcode)+' 查询营养</button>';
+       '<button class="btn block" onclick="lookupBarcode(_lastScanBarcode,_lastScanCode)">按 '+escapeHtml(barcode)+' 查询营养</button>';
   }
+  h+='<button class="btn ghost block" style="margin-top:8px" onclick="showBcManualForm(_lastScanCode,null)">把这个二维码绑定到商品并补录</button>';
   if(/^(https?:\/\/|www\.)/i.test(raw)){
     h+='<button class="btn ghost block" style="margin-top:8px" onclick="window.open(_lastScanUrl,\'_blank\')">打开这个链接</button>';
   }
@@ -823,44 +960,173 @@ function showQRResult(raw,fmt,barcode){
      '<button class="btn ghost block" style="margin-top:8px" onclick="manualBarcode()">手动输入条码</button>';
   showModal(h);
 }
-function showBarcodeMiss(code,why){
-  _lastScanCode=code||"";
-  showModal('<span class="close-x" onclick="closeModal()">✕</span><h3>'+(why==="net"?"查询失败":"未收录该条码")+'</h3>'+
-    '<div class="scan-result">'+escapeHtml(code||"—")+'</div>'+
-    '<div class="hint">'+(why==="net"?"网络异常，请检查网络后重试。":"Open Food Facts 暂无此商品。")+
-      '可看包装上的「营养成分表」用搜索记录，或换一个条码再试。</div>'+
-    '<button class="btn ghost block" onclick="scanBarcode()">重新扫</button>'+
-    '<button class="btn ghost block" style="margin-top:8px" onclick="manualBarcode()">换个条码</button>');
+
+/* 统一的商品结果卡片 */
+function showProductCard(prod,key,source){
+  _lastScanCode=bcKey(key); _lastProd=prod;
+  _pickTemp={n:prod.n,g:prod.g,c:prod.c,p:prod.p,f:prod.f,k:prod.k,baseG:prod.g};
+  _curMeal=guessMeal();
+  showModal('<span class="close-x" onclick="closeModal()">✕</span><h3>'+escapeHtml(prod.n)+'</h3>'+
+    '<div class="scan-result">'+
+      '<span class="bc-src-badge">'+escapeHtml(source||"")+'</span><br>'+
+      '每 100g：'+Math.round(prod.k)+' kcal · 碳 '+Math.round(prod.c)+'g · 蛋 '+Math.round(prod.p)+'g · 脂 '+Math.round(prod.f)+'g'+
+    '</div>'+
+    '<label>份量（克，默认按整包 '+prod.g+'g）</label>'+
+    '<div class="stepper"><button onclick="stepQtyBc(-10)">−</button><input id="gramInput" type="number" value="'+prod.g+'"><button onclick="stepQtyBc(10)">+</button></div>'+
+    '<div class="hint" id="kcalPreview">'+prod.g+'g ≈ '+Math.round(prod.k*prod.g/100)+' kcal</div>'+
+    '<button class="btn block" onclick="confirmAddBc()">加入'+MEAL_NAMES[_curMeal]+'</button>'+
+    '<button class="btn ghost block" style="margin-top:8px" onclick="showBcManualForm(_lastScanCode,_lastProd)">照包装修正并保存到本地库</button>'+
+    '<div class="hint">已自动存入「我的条码库」，下次扫这个码不用联网、秒出数据。</div>');
+}
+/* 照包装营养成分表补录，并把这个码记到本机 */
+function showBcManualForm(key,prod){
+  key=bcKey(key); prod=prod||{};
+  _lastScanCode=key;
+  showModal('<span class="close-x" onclick="closeModal()">✕</span><h3>照包装成分表补录</h3>'+
+    '<div class="hint">翻到包装背面「营养成分表」，通常写的是<b>每 100 克</b>。填一次就永久记住这个码（' + escapeHtml(key.length>30?key.slice(0,30)+"…":key) + '）。</div>'+
+    '<label>商品名称</label><input id="bcName" placeholder="如 某品牌苏打饼干" value="'+escapeHtml(prod.n||"")+'">'+
+    '<label>整包规格（克 / 毫升，作为默认份量）</label><input id="bcGram" type="number" inputmode="decimal" value="'+(prod.g||100)+'">'+
+    '<div class="row2"><div><label>每100g 热量 kcal</label><input id="bcK" type="number" inputmode="decimal" value="'+(prod.k||0)+'"></div>'+
+    '<div><label>碳水 g</label><input id="bcC" type="number" inputmode="decimal" value="'+(prod.c||0)+'"></div></div>'+
+    '<div class="row2"><div><label>蛋白质 g</label><input id="bcP" type="number" inputmode="decimal" value="'+(prod.p||0)+'"></div>'+
+    '<div><label>脂肪 g</label><input id="bcF" type="number" inputmode="decimal" value="'+(prod.f||0)+'"></div></div>'+
+    '<button class="btn block" onclick="saveBcManual()">保存并继续</button>'+
+    '<button class="btn ghost block" style="margin-top:8px" onclick="scanBarcode()">返回扫码</button>'+
+    '<div class="hint">只存本机浏览器，不上传。数据请以包装标签为准，本工具仅作记录估算。</div>');
+}
+function saveBcManual(){
+  var n=(document.getElementById("bcName").value||"").trim();
+  if(!n){ toast("请填商品名称"); return; }
+  var g=num(document.getElementById("bcGram").value,100); if(g<1) g=100;
+  var o={n:n,g:Math.round(g),
+    k:num(document.getElementById("bcK").value,0),
+    c:num(document.getElementById("bcC").value,0),
+    p:num(document.getElementById("bcP").value,0),
+    f:num(document.getElementById("bcF").value,0)};
+  var lib=loadBcLib(); lib[bcKey(_lastScanCode)]=o; saveBcLib(lib);
+  toast("已记住这个码，下次扫直接出数据");
+  showProductCard(o,_lastScanCode,"本地条码库");
+}
+/* 数据源设置：可接自建代理或已授权的国内食物库接口 */
+function showBcSrcSettings(){
+  var s=loadBcSrc();
+  showModal('<span class="close-x" onclick="closeModal()">✕</span><h3>条码数据源设置</h3>'+
+    '<div class="bc-tip">默认只查免费的 Open Food Facts，标记为中国的产品约 1600 条，国产包装食品大多查不到。如果你有自己的接口（或已获授权的国内食物库代理），填在这里会<b>优先于</b> OFF 查询。</div>'+
+    '<div class="switch-row"><div><div class="t">启用自定义数据源</div><div class="d">查不到时仍会自动回退 OFF</div></div>'+
+      '<label class="sw"><input type="checkbox" id="bcSrcOn"'+(s.enabled?' checked':'')+'><i></i></label></div>'+
+    '<label>接口 URL（用 {code} 代替条码）</label>'+
+    '<input id="bcSrcUrl" placeholder="https://你的服务/barcode?code={code}" value="'+escapeHtml(s.url||"")+'" autocomplete="off">'+
+    '<label>请求头（可选，格式 名称: 值）</label>'+
+    '<input id="bcSrcHeader" placeholder="Authorization: Bearer xxxxx" value="'+escapeHtml(s.header||"")+'" autocomplete="off">'+
+    '<div class="hint">返回 JSON 里含 name / calories(或 energy-kcal_100g) / protein / fat / carbohydrate 等字段即可自动解析。<br>⚠️ 薄荷开放平台等需要 AppKey + sign 签名，不能把密钥放在网页里，请通过自己的服务端转发后把地址填在这里。</div>'+
+    '<button class="btn block" onclick="saveBcSrcFromForm()">保存数据源</button>'+
+    '<button class="btn ghost block" style="margin-top:8px" onclick="showBcLib()">查看我的条码库</button>'+
+    '<button class="btn ghost block" style="margin-top:8px" onclick="scanBarcode()">返回扫码</button>');
+}
+function saveBcSrcFromForm(){
+  var o={
+    enabled:!!(document.getElementById("bcSrcOn")&&document.getElementById("bcSrcOn").checked),
+    url:(document.getElementById("bcSrcUrl").value||"").trim(),
+    header:(document.getElementById("bcSrcHeader").value||"").trim()
+  };
+  if(o.enabled && o.url.indexOf("{code}")<0){ toast("URL 里要保留 {code} 占位符"); return; }
+  saveBcSrc(o); closeModal(); toast("数据源已保存");
+}
+/* 我的条码库 */
+function showBcLib(){
+  var lib=loadBcLib(); _bcLibKeys=Object.keys(lib);
+  var h='<span class="close-x" onclick="closeModal()">✕</span><h3>我的条码库（'+_bcLibKeys.length+'）</h3>'+
+    '<div class="hint">查不到时照包装补录的商品会存这里，扫码时优先命中，不需要联网。</div>';
+  if(!_bcLibKeys.length){ h+='<div class="empty">还没有记录。扫一个查不到的商品，点「照包装成分表补录」即可添加。</div>'; }
+  else{
+    h+='<div id="bcLibList">';
+    _bcLibKeys.forEach(function(k,i){
+      var o=lib[k]||{};
+      h+='<div class="bc-lib-item"><div><div class="n">'+escapeHtml(o.n||"未命名")+'</div>'+
+         '<div class="d">'+escapeHtml(k.length>26?k.slice(0,26)+"…":k)+' · 每100g '+Math.round(num(o.k,0))+' kcal</div></div>'+
+         '<span class="x" onclick="deleteBcLibItem('+i+')">删除</span></div>';
+    });
+    h+='</div><button class="btn ghost block" style="margin-top:8px;color:var(--red)" onclick="clearBcLib()">清空条码库</button>';
+  }
+  h+='<button class="btn ghost block" style="margin-top:8px" onclick="scanBarcode()">返回扫码</button>';
+  showModal(h);
+}
+function deleteBcLibItem(i){
+  var k=_bcLibKeys[i]; if(!k) return;
+  var lib=loadBcLib(); delete lib[k]; saveBcLib(lib); showBcLib(); toast("已删除");
+}
+function clearBcLib(){
+  if(!confirm("清空本机保存的所有条码商品？饮食记录不受影响。")) return;
+  try{ localStorage.removeItem(BC_LIB_KEY); }catch(e){}
+  showBcLib(); toast("已清空");
+}
+
+/* 查询中状态（可取消，避免国内访问 OFF 长时间无反馈） */
+function showSearching(key){
+  showModal('<span class="close-x" onclick="cancelQuery()">✕</span><h3>查询营养数据</h3>'+
+    '<div class="scan-result">'+escapeHtml(key)+'</div>'+
+    '<div class="scan-status" id="queryStatus">正在查询…</div>'+
+    '<button class="btn ghost block" onclick="cancelQuery()">取消</button>');
+}
+function updateSearching(t){ var el=document.getElementById("queryStatus"); if(el) el.textContent=t; }
+function cancelQuery(){ _querySeq++; closeModal(); toast("已取消查询"); }
+
+function showBarcodeMiss(key,why,code){
+  _lastScanCode=bcKey(key);
+  _lastQueryCode=String(code||key||"").trim();
+  var title = why==="net" ? "网络不通 / 查询超时" : "这个码查不到营养数据";
+  var explain = why==="net"
+    ? "连不上 Open Food Facts（国内访问经常超时或被限流）。这不代表商品不存在，可以稍后重试、配置数据源，或直接照包装补录。"
+    : "条码已正确读出，但免费公共库里没有这个国产商品（或只有空条目）。薄荷用的是自建国内库，所以它能查到。";
+  showModal('<span class="close-x" onclick="closeModal()">✕</span><h3>'+title+'</h3>'+
+    '<div class="scan-result">'+escapeHtml(code||key||"—")+'</div>'+
+    '<div class="bc-tip">'+explain+'</div>'+
+    '<button class="btn block" onclick="showBcManualForm(_lastScanCode,null)">照包装成分表补录（记住这个码）</button>'+
+    '<button class="btn ghost block" style="margin-top:8px" onclick="lookupBarcode(_lastQueryCode,_lastScanCode)">重新查询</button>'+
+    '<button class="btn ghost block" style="margin-top:8px" onclick="showBcSrcSettings()">配置数据源</button>'+
+    '<button class="btn ghost block" style="margin-top:8px" onclick="scanBarcode()">重新扫 / 换个条码</button>');
 }
 function manualBarcode(){
   stopScanTracks();
   showModal('<span class="close-x" onclick="closeModal()">✕</span><h3>输入条码</h3>'+
     '<input id="bcInput" placeholder="包装上条形码下方那串数字，如 6901234567892" inputmode="numeric">'+
     '<button class="btn block" style="margin-top:10px" onclick="lookupBarcode(document.getElementById(\'bcInput\').value)">查询</button>'+
+    '<button class="btn ghost block" style="margin-top:8px" onclick="showBcLib()">我的条码库</button>'+
     '<button class="btn ghost block" style="margin-top:8px" onclick="scanBarcode()">返回扫码</button>'+
-    '<div class="hint">走 Open Food Facts 公共数据库，无需 AI 密钥。二维码内容（网址/溯源码）不适用此入口。</div>');
+    '<div class="hint">优先查本机条码库，其次自定义数据源，最后 Open Food Facts。二维码内容（网址/溯源码）不适用此入口。</div>');
 }
-function lookupBarcode(code){
+/* 查询链路：本地条码库 → 自定义数据源 → OFF 多端点；区分未收录与网络失败 */
+function lookupBarcode(code,rawKey){
   code=String(code||"").trim();
   if(!code){ toast("请输入条码"); return; }
+  var key=bcKey(rawKey||code);
   stopScanTracks();
-  toast("查询中… "+code);
-  fetch("https://world.openfoodfacts.org/api/v0/product/"+encodeURIComponent(code)+".json")
-    .then(function(r){ return r.ok ? r.json() : Promise.reject(new Error("HTTP "+r.status)); })
-    .then(function(j){
-      if(j && j.status===1 && j.product){
-        var p=j.product, n=p.product_name||("条码"+code);
-        var nut=p.nutriments||{};
-        var kcal=num(nut["energy-kcal_100g"], num(nut.energy_kcal_100g,0));
-        var c=num(nut.carbohydrates_100g,0), pr=num(nut.proteins_100g,0), f=num(nut.fat_100g,0);
-        _pickTemp={n:n,g:100,c:c,p:pr,f:f,k:kcal,baseG:100};
-        _curMeal=guessMeal();
-        showModal('<span class="close-x" onclick="closeModal()">✕</span><h3>'+escapeHtml(n)+'</h3>'+
-          '<label>份量（克）</label><div class="stepper"><button onclick="stepQtyBc(-10)">−</button><input id="gramInput" type="number" value="100"><button onclick="stepQtyBc(10)">+</button></div>'+
-          '<div class="hint" id="kcalPreview">100g ≈ '+Math.round(kcal)+' kcal</div>'+
-          '<button class="btn block" onclick="confirmAddBc()">加入'+MEAL_NAMES[_curMeal]+'</button>');
-      } else { showBarcodeMiss(code,"miss"); }
-    })["catch"](function(){ showBarcodeMiss(code,"net"); });
+  var lib=loadBcLib();
+  if(lib[key]){ toast("本地条码库命中"); showProductCard(lib[key],key,"本地条码库"); return; }
+  _querySeq++; var seq=_querySeq;
+  showSearching(key);
+  updateSearching("正在查本地与自定义数据源…");
+  var src=loadBcSrc();
+  var chain=(src.enabled&&src.url)?queryCustomSource(code,src):Promise.resolve(null);
+  chain.then(function(prod){
+    if(seq!==_querySeq) return null;
+    if(prod) return {prod:prod,source:"自定义数据源"};
+    return queryOFF(code,updateSearching).then(function(r){
+      if(seq!==_querySeq) return null;
+      if(r.prod) return {prod:r.prod,source:"Open Food Facts"};
+      return {prod:null,reason:r.reason};
+    });
+  }).then(function(res){
+    if(!res||seq!==_querySeq) return;
+    if(res.prod){
+      var lib2=loadBcLib(); lib2[key]=res.prod; saveBcLib(lib2);
+      showProductCard(res.prod,key,res.source);
+    } else {
+      showBarcodeMiss(key,res.reason||"miss",code);
+    }
+  })["catch"](function(){
+    if(seq===_querySeq) showBarcodeMiss(key,"net",code);
+  });
 }
 function stepQtyBc(d){
   var el=document.getElementById("gramInput"); if(!el||!_pickTemp) return;
