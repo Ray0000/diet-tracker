@@ -237,15 +237,16 @@
     <div class="card">
       <h2>AI 设置（自带密钥）</h2>
       <label>供应商</label>
-      <select id="aiProvider">
+      <select id="aiProvider" onchange="onProviderChange()">
         <option value="gemini">Google Gemini（推荐，有免费额度）</option>
+        <option value="deepseek">DeepSeek</option>
         <option value="openai">OpenAI 兼容接口</option>
       </select>
       <label>API Key</label>
       <input id="aiKey" type="password" placeholder="留空则仅能用扫码/手动/搜索">
       <label>模型</label>
       <input id="aiModel" value="gemini-2.0-flash">
-      <div class="hint">Key 仅存本地，请求从你的设备直连 AI 厂商；不填则拍照/语音识别不可用，其余功能不受影响。</div>
+      <div class="hint">Key 仅存本地，请求从你的设备直连 AI 厂商。不填也能用搜索、扫码、手动记录和离线语音识别；拍照识别与 AI 智能拆解才需要密钥。<br>DeepSeek：接口 api.deepseek.com，文字/语音记录用 <b>deepseek-v4-flash</b>；拍照识别需在「模型」里另填其官方支持图像理解的模型（见 DeepSeek「图像理解」文档）。</div>
       <button class="btn ghost block" onclick="saveAI()">保存 AI 设置</button>
     </div>
 
@@ -612,7 +613,12 @@ function photoPicker(){
   };
   inp.click();
 }
+function guessMeal(){
+  var h=new Date().getHours();
+  return h<10?"breakfast":(h<14?"lunch":(h<17?"snack":"dinner"));
+}
 function recognizePhoto(b64){
+  _curMeal=guessMeal();
   toast("AI 识别中…");
   var sys="你是营养识别助手。识别图片中所有食物，输出严格 JSON 数组，每项含 name(中文菜名)、grams(估计克重数字)、calories_per_100g、protein、fat、carb(均为每100克数值)。不要输出多余文字。";
   callAI(sys,"请识别这张饮食照片",b64).then(function(txt){
@@ -633,7 +639,10 @@ function renderAiResults(){
        '<div class="g">每100g '+it.per100.k+' kcal</div></div>'+
        '<div style="display:flex;align-items:center;gap:4px"><input style="width:56px;padding:4px" type="number" value="'+it.g+'" oninput="_aiResults['+i+'].g=this.value"><span style="font-size:11px;color:var(--sub)">g</span></div></div>';
   });
-  h+='</div><label>加入哪一餐</label><select id="aiMeal"><option value="breakfast">早餐</option><option value="lunch" selected>午餐</option><option value="dinner">晚餐</option><option value="snack">加餐</option></select>'+
+  var mealOpts=Object.keys(MEAL_NAMES).map(function(k){
+    return '<option value="'+k+'"'+(k===_curMeal?' selected':'')+'>'+MEAL_NAMES[k]+'</option>';
+  }).join("");
+  h+='</div><label>加入哪一餐</label><select id="aiMeal">'+mealOpts+'</select>'+
      '<button class="btn block" style="margin-top:10px" onclick="confirmAiAdd()">全部加入</button>';
   showModal(h);
 }
@@ -664,6 +673,29 @@ function parseVoice(){
   if(!txt){ toast("说点什么吧"); return; }
   var m="lunch";
   if(txt.indexOf("早餐")>=0)m="breakfast"; else if(txt.indexOf("午餐")>=0)m="lunch"; else if(txt.indexOf("晚餐")>=0)m="dinner"; else if(txt.indexOf("加餐")>=0)m="snack";
+
+  // 配置了密钥（Gemini / DeepSeek / OpenAI 均可）就交给 AI 拆解，失败自动回退离线规则
+  if(DB.ai.key){
+    _curMeal=m;
+    toast("AI 解析中…");
+    var sys="你是营养记录助手。把用户的一句中文饮食描述拆成食物条目，输出严格 JSON 数组，每项含 name(中文食物名)、grams(估计食用克重数字)、calories_per_100g、carb、protein、fat(均为每100克数值)。「2个鸡蛋」「1杯牛奶」这类按常规克重估算。不要输出多余文字。";
+    callAI(sys,"请拆解这句饮食记录："+txt,null).then(function(r){
+      var arr=extractJSON(r);
+      if(!arr||!arr.length){ toast("AI 没解析出食物，已改用离线识别"); offlineVoice(txt,m); return; }
+      _aiResults=arr.map(function(x){
+        return {n:String(x.name||"食物"), g:num(x.grams,100),
+                per100:{k:num(x.calories_per_100g,0), c:num(x.carb,0), p:num(x.protein,0), f:num(x.fat,0)}};
+      });
+      renderAiResults();
+    })["catch"](function(e){
+      toast("AI 调用失败，已改用离线识别");
+      offlineVoice(txt,m);
+    });
+    return;
+  }
+  offlineVoice(txt,m);
+}
+function offlineVoice(txt,m){
   var added=0;
   var units="个|杯|碗|块|份|根|片|把|包|罐|只|袋|瓶|克|g|ml|毫升|勺|条";
   FOODS.forEach(function(f){
@@ -706,14 +738,39 @@ function callAI(system,userText,imageB64){
         return t;
       });
   } else {
-    return fetch("https://api.openai.com/v1/chat/completions",{method:"POST",
+    // OpenAI 兼容格式：OpenAI 官方 / DeepSeek 均走这套
+    var isDS = (cfg.provider==="deepseek");
+    var endpoint = isDS ? "https://api.deepseek.com/chat/completions"
+                        : "https://api.openai.com/v1/chat/completions";
+    var model = cfg.model || (isDS ? "deepseek-v4-flash" : "gpt-4o-mini");
+    var content = imageB64
+      ? [{type:"text",text:userText},{type:"image_url",image_url:{url:imageB64}}]
+      : userText;
+    return fetch(endpoint,{method:"POST",
       headers:{"Content-Type":"application/json","Authorization":"Bearer "+cfg.key},
-      body:JSON.stringify({model:cfg.model||"gpt-4o-mini",messages:[
+      body:JSON.stringify({model:model,stream:false,messages:[
         {role:"system",content:system},
-        {role:"user",content:imageB64?[{type:"text",text:userText},{type:"image_url",image_url:{url:imageB64}}]:userText}
+        {role:"user",content:content}
       ]})})
-      .then(function(r){ return r.json().then(function(j){ if(!r.ok||j.error) throw new Error((j.error&&j.error.message)||("HTTP "+r.status)); return j; }); })
-      .then(function(j){ var c=j.choices&&j.choices[0]&&j.choices[0].message; if(!c) throw new Error("模型未返回内容"); return c.content||""; });
+      .then(function(r){
+        return r.text().then(function(raw){
+          var j={};
+          try{ j=JSON.parse(raw); }catch(e){}
+          if(!r.ok || j.error){
+            var msg=(j.error&&(j.error.message||j.error.type))||("HTTP "+r.status+(raw?"："+raw.slice(0,80):""));
+            if(isDS && imageB64 && r.status===400){
+              msg="该模型可能不支持图片输入。请在「模型」里填 DeepSeek 官方支持图像理解的模型；文字/语音记录用 deepseek-v4-flash 即可。原始错误："+msg;
+            }
+            throw new Error(msg);
+          }
+          return j;
+        });
+      })
+      .then(function(j){
+        var c=j.choices&&j.choices[0]&&j.choices[0].message;
+        if(!c) throw new Error("模型未返回内容");
+        return c.content||"";
+      });
   }
 }
 function extractJSON(txt){
@@ -851,12 +908,25 @@ function saveProfile(){
   document.getElementById("fWeight").value=p.weight;
   save(); renderToday(); renderTrend(); toast("目标已更新："+targetKcal()+" kcal");
 }
+function defaultModel(p){
+  if(p==="deepseek") return "deepseek-v4-flash";
+  if(p==="openai")   return "gpt-4o-mini";
+  return "gemini-2.0-flash";
+}
+function onProviderChange(){
+  var p=document.getElementById("aiProvider").value;
+  var el=document.getElementById("aiModel");
+  var cur=(el.value||"").trim();
+  var presets=["gemini-2.0-flash","gpt-4o-mini","deepseek-v4-flash","deepseek-chat","deepseek-reasoner"];
+  // 只在为空或仍是系统推荐名时自动替换，不覆盖用户手填的自定义模型
+  if(!cur || presets.indexOf(cur)>=0) el.value=defaultModel(p);
+}
 function saveAI(){
   DB.ai.provider=document.getElementById("aiProvider").value;
   DB.ai.key=(document.getElementById("aiKey").value||"").trim();
-  DB.ai.model=(document.getElementById("aiModel").value||"").trim()||(DB.ai.provider==="gemini"?"gemini-2.0-flash":"gpt-4o-mini");
+  DB.ai.model=(document.getElementById("aiModel").value||"").trim()||defaultModel(DB.ai.provider);
   document.getElementById("aiModel").value=DB.ai.model;
-  save(); toast("AI 设置已保存");
+  save(); toast("AI 设置已保存（"+({gemini:"Gemini",deepseek:"DeepSeek",openai:"OpenAI"})[DB.ai.provider]+"）");
 }
 function exportData(){
   try{
