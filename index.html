@@ -221,7 +221,7 @@
       </div>
       <div class="switch-row">
         <div><div class="t">自动拉取步数与运动消耗</div><div class="d">连接健康后每天自动写入</div></div>
-        <label class="sw"><input type="checkbox" id="autoSync" checked><i></i></label>
+        <label class="sw"><input type="checkbox" id="autoSync" checked onchange="toggleAutoSync(this)"><i></i></label>
       </div>
       <div class="row2" style="margin-top:10px">
         <div><label>今日步数</label><input id="mSteps" type="number" placeholder="手动 / 自动"></div>
@@ -276,75 +276,110 @@
 /* ============ 存储 ============ */
 var LS_KEY = "qingshiji_v2";
 var DB = load();
-function load(){
-  var d = localStorage.getItem(LS_KEY);
-  if(d){ try{ return JSON.parse(d); }catch(e){} }
+function defaults(){
   return {
     profile:{gender:"m",age:30,height:170,weight:65,act:1.375,goal:0},
     ai:{provider:"gemini",key:"",model:"gemini-2.0-flash"},
     settings:{healthOn:false,autoSync:true},
-    days:{}   // "2026-11-28": {meals:{breakfast:[],lunch:[],dinner:[],snack:[]}, water:0, exercise:{steps:0,burn:0,active:0,source:"manual"}}
+    days:{}
   };
 }
-function save(){ localStorage.setItem(LS_KEY, JSON.stringify(DB)); }
+function load(){
+  var base = defaults();
+  var d = null;
+  try{ d = localStorage.getItem(LS_KEY); }catch(e){}
+  if(d){ try{
+    var o = JSON.parse(d);
+    if(o && typeof o==="object"){
+      o.profile  = Object.assign({}, base.profile,  o.profile  || {});
+      o.ai       = Object.assign({}, base.ai,       o.ai       || {});
+      o.settings = Object.assign({}, base.settings, o.settings || {});
+      if(!o.days || typeof o.days!=="object") o.days = {};
+      return o;
+    }
+  }catch(e){} }
+  return base;
+}
+function save(){
+  try{ localStorage.setItem(LS_KEY, JSON.stringify(DB)); }
+  catch(e){ toast("保存失败：请关闭无痕模式或清理存储空间"); }
+}
+function num(v,def){ var n=parseFloat(v); return isFinite(n)?n:(def||0); }
 function dayKey(d){ d=d||new Date(); var m=d.getMonth()+1,dd=d.getDate(); return d.getFullYear()+"-"+(m<10?"0"+m:m)+"-"+(dd<10?"0"+dd:dd); }
 function today(){ return dayKey(); }
 function getDay(k){
   k=k||today();
   if(!DB.days[k]) DB.days[k]={meals:{breakfast:[],lunch:[],dinner:[],snack:[]},water:0,exercise:{steps:0,burn:0,active:0,source:"manual"}};
-  return DB.days[k];
+  var d=DB.days[k];
+  if(!d.meals || typeof d.meals!=="object") d.meals={breakfast:[],lunch:[],dinner:[],snack:[]};
+  ["breakfast","lunch","dinner","snack"].forEach(function(m){ if(!Array.isArray(d.meals[m])) d.meals[m]=[]; });
+  if(typeof d.water!=="number") d.water=0;
+  if(!d.exercise || typeof d.exercise!=="object") d.exercise={steps:0,burn:0,active:0,source:"manual"};
+  return d;
+}
+function exerciseOf(k){
+  var d=DB.days[k];
+  return (d && d.exercise) || {steps:0,burn:0,active:0,source:"manual"};
 }
 
-/* ============ 食物库（本地常见中餐 + 通用） ============ */
+/* ============ 食物库（每 100g 口径；g = 1 份的克重） ============ */
 var FOODS = [
-  {n:"米饭",u:"碗",g:150,c:174,p:3.9,f:0.5,kcal:116},
+  {n:"米饭",u:"碗",g:150,c:25.9,p:2.6,f:0.3,kcal:116},
   {n:"馒头",u:"个",g:100,c:47,p:7,f:1.1,kcal:236},
-  {n:"全麦面包",u:"片",g:40,c:18,p:3.6,f:1.2,kcal:99},
-  {n:"鸡蛋",u:"个",g:50,c:0.6,p:6.5,f:5,kcal:72},
-  {n:"纯牛奶",u:"杯",g:250,c:12.5,p:8,f:8,kcal:162},
-  {n:"无糖豆浆",u:"杯",g:250,c:3,p:9,f:4,kcal:79},
-  {n:"鸡胸肉",u:"块",g:100,c:0,p:22,f:2,kcal:110},
-  {n:"瘦猪肉",u:"份",g:100,c:0,p:20,f:6,kcal:143},
+  {n:"全麦面包",u:"片",g:40,c:45,p:9,f:3,kcal:247,alias:["面包"]},
+  {n:"鸡蛋",u:"个",g:50,c:1.2,p:13,f:10,kcal:144,alias:["水煮蛋"]},
+  {n:"纯牛奶",u:"杯",g:250,c:5,p:3.2,f:3.2,kcal:65,alias:["牛奶"]},
+  {n:"无糖豆浆",u:"杯",g:250,c:1.2,p:3.6,f:1.6,kcal:31.6,alias:["豆浆"]},
+  {n:"鸡胸肉",u:"块",g:100,c:0,p:22,f:2,kcal:110,alias:["鸡胸"]},
+  {n:"瘦猪肉",u:"份",g:100,c:0,p:20,f:6,kcal:143,alias:["猪肉"]},
   {n:"牛肉",u:"份",g:100,c:0,p:20,f:4,kcal:125},
   {n:"三文鱼",u:"块",g:100,c:0,p:20,f:13,kcal:208},
   {n:"虾",u:"份",g:100,c:0.5,p:18,f:0.7,kcal:87},
   {n:"西兰花",u:"份",g:100,c:4,p:2.8,f:0.4,kcal:34},
   {n:"青菜",u:"份",g:100,c:2,p:1.5,f:0.2,kcal:15},
-  {n:"番茄",u:"个",g:150,c:5,p:1.4,f:0.3,kcal:27},
-  {n:"苹果",u:"个",g:200,c:27,p:0.5,f:0.4,kcal:104},
+  {n:"番茄",u:"个",g:150,c:3.3,p:0.9,f:0.2,kcal:18,alias:["西红柿"]},
+  {n:"苹果",u:"个",g:200,c:13.5,p:0.3,f:0.2,kcal:52},
   {n:"香蕉",u:"根",g:100,c:22,p:1.4,f:0.4,kcal:89},
-  {n:"红薯",u:"个",g:150,c:38,p:2,f:0.3,kcal:165},
-  {n:"玉米",u:"根",g:150,c:33,p:5,f:2,kcal:165},
+  {n:"红薯",u:"个",g:150,c:25.3,p:1.3,f:0.2,kcal:110,alias:["地瓜"]},
+  {n:"玉米",u:"根",g:150,c:22,p:3.3,f:1.3,kcal:110},
   {n:"豆腐",u:"块",g:100,c:2,p:8,f:4,kcal:76},
-  {n:"面条(熟)",u:"碗",g:200,c:56,p:7,f:1,kcal:260},
-  {n:"饺子",u:"个",g:20,c:5,p:1.8,f:1,kcal:37},
-  {n:"拿铁",u:"杯",g:250,c:10,p:8,f:8,kcal:148},
-  {n:"美式咖啡",u:"杯",g:240,c:1,p:0.5,f:0,kcal:8},
-  {n:"酸奶(无糖)",u:"杯",g:100,c:4,p:3.5,f:3,kcal:57},
-  {n:"坚果混合",u:"把",g:25,c:5,p:5,f:13,kcal:155},
-  {n:"薯片",u:"包",g:50,c:27,p:3,f:17,kcal:270},
-  {n:"可乐",u:"罐",g:330,c:35,p:0,f:0,kcal:139}
+  {n:"面条(熟)",u:"碗",g:200,c:28,p:3.5,f:0.5,kcal:130,alias:["面条"]},
+  {n:"饺子",u:"个",g:20,c:25,p:9,f:5,kcal:185},
+  {n:"拿铁",u:"杯",g:250,c:4,p:3.2,f:3.2,kcal:59},
+  {n:"美式咖啡",u:"杯",g:240,c:0.4,p:0.2,f:0,kcal:3.3,alias:["咖啡"]},
+  {n:"酸奶(无糖)",u:"杯",g:100,c:4,p:3.5,f:3,kcal:57,alias:["酸奶"]},
+  {n:"坚果混合",u:"把",g:25,c:20,p:20,f:52,kcal:620,alias:["坚果"]},
+  {n:"薯片",u:"包",g:50,c:54,p:6,f:34,kcal:540},
+  {n:"可乐",u:"罐",g:330,c:10.6,p:0,f:0,kcal:42}
 ];
 
 /* ============ 计算 ============ */
 var MEAL_NAMES = {breakfast:"早餐",lunch:"午餐",dinner:"晚餐",snack:"加餐"};
 function bmr(){
   var p=DB.profile;
-  var v = 10*p.weight + 6.25*p.height - 5*p.age;
+  var v = 10*num(p.weight,65) + 6.25*num(p.height,170) - 5*num(p.age,30);
   return p.gender==="m" ? v+5 : v-161;
 }
-function tdee(){ return bmr()*DB.profile.act; }
-function targetKcal(){ return Math.round(tdee()+DB.profile.goal); }
+function tdee(){ return bmr()*num(DB.profile.act,1.375); }
+function targetKcal(){ return Math.max(800, Math.round(tdee()+num(DB.profile.goal,0))); }
 function macroTargets(){
   var k = targetKcal();
   return { carb:Math.round(k*0.5/4), pro:Math.round(k*0.25/4), fat:Math.round(k*0.25/9) };
 }
+/* 所有记录项的 k/c/p/f 统一存「实际摄入值」 */
 function dayTotals(k){
-  var d=getDay(k), t={kcal:0,c:0,p:0,f:0};
+  var d=DB.days[k], t={kcal:0,c:0,p:0,f:0};
+  if(!d || !d.meals) return t;
   Object.keys(d.meals).forEach(function(m){
-    d.meals[m].forEach(function(it){
-      var ratio=it.g/100;
-      t.kcal+=it.k; t.c+=it.c*ratio; t.p+=it.p*ratio; t.f+=it.f*ratio;
+    (d.meals[m]||[]).forEach(function(it){
+      if(it.v===2){
+        t.kcal+=num(it.k,0); t.c+=num(it.c,0); t.p+=num(it.p,0); t.f+=num(it.f,0);
+      }else{
+        // 旧版存档：k 直接累加，c/p/f 为每100g 值，保持不变以免历史数字变动
+        var ratio=num(it.g,100)/100;
+        t.kcal+=num(it.k,0);
+        t.c+=num(it.c,0)*ratio; t.p+=num(it.p,0)*ratio; t.f+=num(it.f,0)*ratio;
+      }
     });
   });
   return t;
@@ -355,7 +390,7 @@ function renderToday(){
   var d=new Date(), wk=["日","一","二","三","四","五","六"][d.getDay()];
   document.getElementById("todayStr").textContent=(d.getMonth()+1)+"月"+d.getDate()+"日 周"+wk;
   var t=dayTotals(), tg=macroTargets(), tk=targetKcal();
-  var burn=(getDay().exercise&&getDay().exercise.burn)||0;
+  var burn=Math.round(num(getDay().exercise.burn,0));
   var intake=Math.round(t.kcal), net=intake-burn;
   var left=tk-net;
 
@@ -372,14 +407,13 @@ function renderToday(){
   document.getElementById("sBurn").textContent=burn;
   document.getElementById("sNet").textContent=net;
 
-  var pct=Math.max(0,Math.min(1,net/tk));
+  var pct=tk>0 ? Math.max(0,Math.min(1,net/tk)) : 0;
   var C=351.9;
   document.getElementById("ringArc").style.strokeDashoffset = C*(1-pct);
   document.getElementById("ringArc").style.stroke = net>tk ? "var(--red)" : "var(--green)";
 
-  // 饮水
   var wd=document.getElementById("waterDots"); wd.innerHTML="";
-  var w=getDay().water||0;
+  var w=Math.round(num(getDay().water,0));
   for(var i=1;i<=8;i++){
     var dot=document.createElement("div");
     dot.className="d"+(i<=w?" full":""); dot.textContent=i<=w?"✓":i;
@@ -388,21 +422,22 @@ function renderToday(){
   }
   document.getElementById("waterTxt").textContent=w+" / 8 杯";
 
-  // 三餐
   var ml=document.getElementById("mealList"); ml.innerHTML="";
   var day=getDay();
   Object.keys(MEAL_NAMES).forEach(function(m){
     var items=day.meals[m]||[], sub=0;
-    items.forEach(function(it){ sub+=it.k; });
+    items.forEach(function(it){ sub+=num(it.k,0); });
     var g=document.createElement("div"); g.className="card meal-group";
     var html='<div class="meal-head"><span>'+MEAL_NAMES[m]+(sub>0?' · '+Math.round(sub)+' kcal':'')+'</span>'+
              '<span class="add" onclick="openSearch(\''+m+'\')">+ 添加</span></div>';
     if(items.length===0){ html+='<div class="empty">暂无记录</div>'; }
     else{
       items.forEach(function(it,idx){
+        var gm=num(it.g,0);
+        var ratio=(it.v===2)?1:(gm/100);
         html+='<div class="food-item"><div><div class="n">'+escapeHtml(it.n)+'</div>'+
-              '<div class="g">'+it.g+'g · 碳'+Math.round(it.c*it.g/100)+' 蛋'+Math.round(it.p*it.g/100)+' 脂'+Math.round(it.f*it.g/100)+'</div></div>'+
-              '<div><span class="k">'+Math.round(it.k)+'</span><span class="del" onclick="delItem(\''+m+'\','+idx+')">✕</span></div></div>';
+              '<div class="g">'+gm+'g · 碳'+Math.round(num(it.c,0)*ratio)+' 蛋'+Math.round(num(it.p,0)*ratio)+' 脂'+Math.round(num(it.f,0)*ratio)+'</div></div>'+
+              '<div><span class="k">'+Math.round(num(it.k,0))+'</span><span class="del" onclick="delItem(\''+m+'\','+idx+')">✕</span></div></div>';
       });
     }
     g.innerHTML=html; ml.appendChild(g);
@@ -413,95 +448,136 @@ function setBar(id,now,tgt){
   document.getElementById(id).style.width=(p*100)+"%";
 }
 function setWater(n){ var d=getDay(); d.water=(d.water===n)?n-1:n; save(); renderToday(); }
-function delItem(m,i){ getDay().meals[m].splice(i,1); save(); renderToday(); }
+function delItem(m,i){
+  var arr=getDay().meals[m]||[];
+  if(i<0||i>=arr.length) return;
+  arr.splice(i,1); save(); renderToday();
+}
 
 /* ============ 添加食物 ============ */
 var _curMeal="lunch";
-function openSearch(meal){ _curMeal=meal||"lunch"; showModal(
-  '<span class="close-x" onclick="closeModal()">✕</span><h3>添加食物 · '+MEAL_NAMES[_curMeal]+'</h3>'+
-  '<input id="searchInput" placeholder="搜索食物，如 鸡蛋" oninput="renderSearchList()" autocomplete="off">'+
-  '<div class="search-list" id="searchList"></div>'
-); setTimeout(function(){ renderSearchList(); var el=document.getElementById("searchInput"); if(el)el.focus(); },50); }
+var _pickTemp=null;
+function openSearch(meal){
+  _curMeal = MEAL_NAMES[meal] ? meal : "lunch";
+  showModal(
+    '<span class="close-x" onclick="closeModal()">✕</span><h3>添加食物 · '+MEAL_NAMES[_curMeal]+'</h3>'+
+    '<input id="searchInput" placeholder="搜索食物，如 鸡蛋" oninput="renderSearchList()" autocomplete="off">'+
+    '<div class="search-list" id="searchList"></div>'
+  );
+  setTimeout(function(){ renderSearchList(); var el=document.getElementById("searchInput"); if(el&&!("ontouchstart" in window))el.focus(); },50);
+}
 function renderSearchList(){
-  var q=(document.getElementById("searchInput").value||"").trim();
-  var list=FOODS.filter(function(f){ return !q||f.n.indexOf(q)>=0; });
+  var el=document.getElementById("searchInput"); if(!el) return;
+  var q=(el.value||"").trim();
+  var list=FOODS.filter(function(f){
+    if(!q) return true;
+    if(f.n.indexOf(q)>=0) return true;
+    return (f.alias||[]).some(function(a){ return a.indexOf(q)>=0; });
+  });
   var h="";
-  list.forEach(function(f,i){
-    h+='<div class="item" onclick="pickFood('+FOODS.indexOf(f)+')"><div><div class="n">'+f.n+
-       '</div><div class="c">每100g '+f.kcal+' kcal · 碳'+f.c+' 蛋'+f.p+' 脂'+f.f+'</div></div><span class="tag">'+f.u+'≈'+f.g+'g</span></div>';
+  list.forEach(function(f){
+    h+='<div class="item" onclick="pickFood('+FOODS.indexOf(f)+')"><div><div class="n">'+escapeHtml(f.n)+
+       '</div><div class="c">每100g '+f.kcal+' kcal · 碳'+f.c+' 蛋'+f.p+' 脂'+f.f+'</div></div><span class="tag">'+escapeHtml(f.u)+'≈'+f.g+'g</span></div>';
   });
   document.getElementById("searchList").innerHTML=h||'<div class="empty">没有找到，试试拍照或手动输入</div>';
 }
 function pickFood(i){
-  var f=FOODS[i]; _pickTemp={n:f.n,g:f.g,c:f.c,p:f.p,f:f.f,k:f.kcal};
+  var f=FOODS[i]; if(!f) return;
+  _pickTemp={n:f.n,g:f.g,c:f.c,p:f.p,f:f.f,k:f.kcal,baseG:f.g};
   var units=f.u?f.u+"（1"+f.u+"≈"+f.g+"g）":"克";
-  showModal('<span class="close-x" onclick="closeModal()">✕</span><h3>'+f.n+'</h3>'+
-    '<label>份量（'+units+'）</label>'+
+  showModal('<span class="close-x" onclick="closeModal()">✕</span><h3>'+escapeHtml(f.n)+'</h3>'+
+    '<label>份量（'+escapeHtml(units)+'）</label>'+
     '<div class="stepper"><button onclick="stepQty(-1)">−</button><input id="qtyInput" type="number" value="1" min="0.5" step="0.5"><button onclick="stepQty(1)">+</button></div>'+
     '<label>或输入克重</label><input id="gramInput" type="number" value="'+f.g+'" oninput="syncQty()">'+
     '<div class="hint" id="kcalPreview"></div>'+
     '<button class="btn block" onclick="confirmAdd()">加入'+MEAL_NAMES[_curMeal]+'</button>'
   );
-  _pickTemp.baseG=f.g;
   updatePreview();
 }
-var _pickTemp=null;
-function stepQty(d){ var el=document.getElementById("qtyInput"); var v=parseFloat(el.value||1)+d; if(v<0.5)v=0.5; el.value=v; syncGram(); }
-function syncGram(){ var q=parseFloat(document.getElementById("qtyInput").value||1); document.getElementById("gramInput").value=Math.round(q*_pickTemp.baseG); updatePreview(); }
-function syncQty(){ var g=parseFloat(document.getElementById("gramInput").value||0); document.getElementById("qtyInput").value=(g/_pickTemp.baseG).toFixed(1); updatePreview(); }
+function stepQty(d){
+  var el=document.getElementById("qtyInput"); if(!el) return;
+  var v=num(el.value,1)+d; if(v<0.5)v=0.5;
+  el.value=v; syncGram();
+}
+function syncGram(){
+  if(!_pickTemp) return;
+  var q=num(document.getElementById("qtyInput").value,1);
+  document.getElementById("gramInput").value=Math.round(q*_pickTemp.baseG);
+  updatePreview();
+}
+function syncQty(){
+  if(!_pickTemp) return;
+  var g=num(document.getElementById("gramInput").value,0);
+  document.getElementById("qtyInput").value=(g/_pickTemp.baseG).toFixed(1);
+  updatePreview();
+}
 function updatePreview(){
-  var g=parseFloat(document.getElementById("gramInput").value||0);
-  var k=_pickTemp.k*g/100;
-  document.getElementById("kcalPreview").textContent=g+"g ≈ "+Math.round(k)+" kcal";
+  if(!_pickTemp) return;
+  var g=num(document.getElementById("gramInput").value,0);
+  document.getElementById("kcalPreview").textContent=g+"g ≈ "+Math.round(_pickTemp.k*g/100)+" kcal";
 }
 function confirmAdd(){
-  var g=parseFloat(document.getElementById("gramInput").value||0); if(g<=0){ toast("请输入份量"); return; }
-  var ratio=g/100;
-  getDay().meals[_curMeal].push({n:_pickTemp.n,g:g,c:_pickTemp.c,p:_pickTemp.p,f:_pickTemp.f,k:_pickTemp.k});
+  if(!_pickTemp){ closeModal(); return; }
+  var g=num(document.getElementById("gramInput").value,0); if(g<=0){ toast("请输入份量"); return; }
+  var r=g/100;
+  getDay().meals[_curMeal].push({n:_pickTemp.n,g:g,c:_pickTemp.c*r,p:_pickTemp.p*r,f:_pickTemp.f*r,k:_pickTemp.k*r,v:2});
   save(); closeModal(); renderToday(); toast("已加入"+MEAL_NAMES[_curMeal]);
 }
 
 /* ============ 扫码 / 拍照 / 语音 ============ */
+var _scanRunning=false;
 function openCamera(mode){
   if(mode==="barcode"){ scanBarcode(); }
   else { photoPicker(); }
 }
+function stopScanTracks(){
+  _scanRunning=false;
+  var v=document.getElementById("scanVideo");
+  if(v&&v.srcObject){ v.srcObject.getTracks().forEach(function(t){ t.stop(); }); v.srcObject=null; }
+}
+function stopScan(){ stopScanTracks(); closeModal(); }
 function scanBarcode(){
   if(!window.BarcodeDetector){ toast("当前环境不支持扫码，请用手动输入条码"); manualBarcode(); return; }
+  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){ toast("无法访问相机，请用手动输入条码"); manualBarcode(); return; }
   var det=new BarcodeDetector({formats:["ean_13","upc_a","code_128","qr_code"]});
-  var v=document.createElement("video"); v.setAttribute("playsinline","");
   navigator.mediaDevices.getUserMedia({video:{facingMode:"environment"}}).then(function(stream){
-    v.srcObject=stream; v.play();
-    showModal('<span class="close-x" onclick="stopScan()">✕</span><h3>扫码</h3><video id="scanVideo" playsinline style="width:100%;border-radius:10px"></video><div class="hint">将条码对准取景框</div>');
-    var vid=document.getElementById("scanVideo"); vid.srcObject=stream; vid.play();
+    showModal('<span class="close-x" onclick="stopScan()">✕</span><h3>扫码</h3><video id="scanVideo" playsinline muted autoplay style="width:100%;border-radius:10px;background:#000;display:block"></video><div class="hint">将条码对准取景框</div>');
+    var vid=document.getElementById("scanVideo");
+    if(!vid){ stream.getTracks().forEach(function(t){t.stop();}); return; }
+    vid.srcObject=stream;
+    vid.play()["catch"](function(){});
+    _scanRunning=true;
     (function loop(){
-      if(!document.getElementById("scanVideo")) return;
+      if(!_scanRunning || !document.getElementById("scanVideo")) return;
       det.detect(vid).then(function(codes){
-        if(codes.length){ var code=codes[0].rawValue; stopScan(); lookupBarcode(code); }
+        if(!_scanRunning) return;
+        if(codes&&codes.length){ var code=codes[0].rawValue; stopScan(); lookupBarcode(code); }
         else { requestAnimationFrame(loop); }
-      })["catch"](function(){ requestAnimationFrame(loop); });
+      })["catch"](function(){ if(_scanRunning) requestAnimationFrame(loop); });
     })();
   })["catch"](function(){ toast("无法打开相机，改用手动输入"); manualBarcode(); });
 }
-function stopScan(){ var v=document.getElementById("scanVideo"); if(v&&v.srcObject){ v.srcObject.getTracks().forEach(function(t){t.stop();}); } closeModal(); }
 function manualBarcode(){
+  stopScanTracks();
   showModal('<span class="close-x" onclick="closeModal()">✕</span><h3>输入条码</h3>'+
     '<input id="bcInput" placeholder="如 6923450601131" inputmode="numeric">'+
     '<button class="btn block" style="margin-top:10px" onclick="lookupBarcode(document.getElementById(\'bcInput\').value)">查询</button>'+
     '<div class="hint">走 Open Food Facts 公共数据库，无需 AI 密钥。</div>');
 }
 function lookupBarcode(code){
+  code=(code||"").trim();
   if(!code){ toast("请输入条码"); return; }
+  stopScanTracks();
   closeModal();
   toast("查询中…");
   fetch("https://world.openfoodfacts.org/api/v0/product/"+encodeURIComponent(code)+".json")
-    .then(function(r){return r.json();})
+    .then(function(r){ return r.ok ? r.json() : Promise.reject(new Error("HTTP "+r.status)); })
     .then(function(j){
-      if(j.status===1 && j.product){
+      if(j && j.status===1 && j.product){
         var p=j.product, n=p.product_name||("条码"+code);
         var nut=p.nutriments||{};
-        var kcal=nut["energy-kcal_100g"]||nut.energy_kcal_100g||0;
-        var c=nut.carbohydrates_100g||0, pr=nut.proteins_100g||0, f=nut.fat_100g||0;
+        var kcal=num(nut["energy-kcal_100g"], num(nut.energy_kcal_100g,0));
+        var c=num(nut.carbohydrates_100g,0), pr=num(nut.proteins_100g,0), f=num(nut.fat_100g,0);
         _pickTemp={n:n,g:100,c:c,p:pr,f:f,k:kcal,baseG:100};
         _curMeal="lunch";
         showModal('<span class="close-x" onclick="closeModal()">✕</span><h3>'+escapeHtml(n)+'</h3>'+
@@ -511,13 +587,24 @@ function lookupBarcode(code){
       } else { toast("数据库未收录该条码，可用搜索或拍照"); }
     })["catch"](function(){ toast("网络错误，改用搜索或手动输入"); });
 }
-function stepQtyBc(d){ var el=document.getElementById("gramInput"); var v=parseFloat(el.value||100)+d; if(v<10)v=10; el.value=v; document.getElementById("kcalPreview").textContent=v+"g ≈ "+Math.round(_pickTemp.k*v/100)+" kcal"; }
-function confirmAddBc(){ var g=parseFloat(document.getElementById("gramInput").value||100); getDay().meals[_curMeal].push({n:_pickTemp.n,g:g,c:_pickTemp.c,p:_pickTemp.p,f:_pickTemp.f,k:_pickTemp.k}); save(); closeModal(); renderToday(); toast("已加入"); }
+function stepQtyBc(d){
+  var el=document.getElementById("gramInput"); if(!el||!_pickTemp) return;
+  var v=num(el.value,100)+d; if(v<10)v=10;
+  el.value=v;
+  document.getElementById("kcalPreview").textContent=v+"g ≈ "+Math.round(_pickTemp.k*v/100)+" kcal";
+}
+function confirmAddBc(){
+  if(!_pickTemp){ closeModal(); return; }
+  var g=num(document.getElementById("gramInput").value,0); if(g<=0){ toast("请输入克重"); return; }
+  var r=g/100;
+  getDay().meals[_curMeal].push({n:_pickTemp.n,g:g,c:_pickTemp.c*r,p:_pickTemp.p*r,f:_pickTemp.f*r,k:_pickTemp.k*r,v:2});
+  save(); closeModal(); renderToday(); toast("已加入");
+}
 
 function photoPicker(){
   var inp=document.createElement("input"); inp.type="file"; inp.accept="image/*"; inp.capture="environment";
   inp.onchange=function(e){
-    var file=e.target.files[0]; if(!file) return;
+    var file=e.target.files&&e.target.files[0]; if(!file) return;
     if(!DB.ai.key){ toast("未配置 AI 密钥，拍照识别不可用"); return; }
     var reader=new FileReader();
     reader.onload=function(ev){ recognizePhoto(ev.target.result); };
@@ -531,10 +618,12 @@ function recognizePhoto(b64){
   callAI(sys,"请识别这张饮食照片",b64).then(function(txt){
     var arr=extractJSON(txt);
     if(!arr||!arr.length){ toast("未能识别，请重试或手动添加"); return; }
-    _aiResults=arr.map(function(x){ return {n:x.name||"食物",g:Number(x.grams)||100,c:Number(x.calories_per_100g?0:0),
-      per100:{k:Number(x.calories_per_100g)||0,c:Number(x.carb)||0,p:Number(x.protein)||0,f:Number(x.fat)||0}}; });
+    _aiResults=arr.map(function(x){
+      return {n:String(x.name||"食物"), g:num(x.grams,100),
+              per100:{k:num(x.calories_per_100g,0), c:num(x.carb,0), p:num(x.protein,0), f:num(x.fat,0)}};
+    });
     renderAiResults();
-  })["catch"](function(e){ toast("AI 调用失败："+(e.message||"检查密钥/网络")); });
+  })["catch"](function(e){ toast("AI 调用失败："+((e&&e.message)||"检查密钥/网络")); });
 }
 var _aiResults=[];
 function renderAiResults(){
@@ -549,11 +638,16 @@ function renderAiResults(){
   showModal(h);
 }
 function confirmAiAdd(){
-  var m=document.getElementById("aiMeal").value;
+  var sel=document.getElementById("aiMeal");
+  var m=(sel&&sel.value)||"lunch"; if(!MEAL_NAMES[m]) m="lunch";
+  var cnt=0;
   _aiResults.forEach(function(it){
-    var g=parseFloat(it.g)||100, r=g/100;
-    getDay().meals[m].push({n:it.n,g:g,c:it.per100.c,p:it.per100.p,f:it.per100.f,k:it.per100.k*g/100*_aiResults.length*0+it.per100.k*r});
+    var g=num(it.g,0); if(g<=0) return;
+    var r=g/100;
+    getDay().meals[m].push({n:it.n||"食物",g:g,c:it.per100.c*r,p:it.per100.p*r,f:it.per100.f*r,k:it.per100.k*r,v:2});
+    cnt++;
   });
+  if(!cnt){ toast("没有可加入的项目"); return; }
   save(); closeModal(); renderToday(); toast("已加入记录");
 }
 function openVoice(){
@@ -563,15 +657,31 @@ function openVoice(){
     '<div class="hint">离线可解析「数字+单位+食物」；配置 AI 密钥后理解更准。</div>'+
     '<button class="btn block" onclick="parseVoice()">解析并添加</button>');
 }
+function escapeRe(s){ return String(s).replace(/[.*+?^${}()|[\]\\]/g,"\\$&"); }
 function parseVoice(){
-  var txt=(document.getElementById("voiceInput").value||"").trim();
+  var el=document.getElementById("voiceInput");
+  var txt=((el&&el.value)||"").trim();
   if(!txt){ toast("说点什么吧"); return; }
   var m="lunch";
   if(txt.indexOf("早餐")>=0)m="breakfast"; else if(txt.indexOf("午餐")>=0)m="lunch"; else if(txt.indexOf("晚餐")>=0)m="dinner"; else if(txt.indexOf("加餐")>=0)m="snack";
   var added=0;
+  var units="个|杯|碗|块|份|根|片|把|包|罐|只|袋|瓶|克|g|ml|毫升|勺|条";
   FOODS.forEach(function(f){
-    var re=new RegExp("(\\d+(?:\\.\\d+)?)("+f.u+"|个|杯|碗|块|份|根|片|把|包|罐)?\\s*"+f.n.replace(/[()]/g,"."),"g");
-    var mt; while((mt=re.exec(txt))){ var q=parseFloat(mt[1])||1; getDay().meals[m].push({n:f.n,g:q*f.g,c:f.c,p:f.p,f:f.f,k:f.kcal*q*f.g/100}); added++; }
+    var names=[f.n, f.n.replace(/\(.*?\)/g,"")].concat(f.alias||[]);
+    names=names.filter(function(v,i,a){ return v && a.indexOf(v)===i; });
+    var alt=names.map(function(v){ return escapeRe(v); }).join("|");
+    try{
+      var re=new RegExp("(\\d+(?:\\.\\d+)?)\\s*("+units+")?\\s*(?:"+alt+")","g");
+      var mt;
+      while((mt=re.exec(txt))!==null){
+        var q=num(mt[1],1); if(q<=0) continue;
+        var unit=mt[2]||"";
+        var g=(unit==="克"||unit==="g"||unit==="ml"||unit==="毫升") ? q : q*f.g;
+        var r=g/100;
+        getDay().meals[m].push({n:f.n,g:g,c:f.c*r,p:f.p*r,f:f.f*r,k:f.kcal*r,v:2});
+        added++;
+      }
+    }catch(e){}
   });
   if(added){ save(); closeModal(); renderToday(); toast("已添加 "+added+" 项到"+MEAL_NAMES[m]); }
   else { toast("没识别出食物，换个说法试试"); }
@@ -580,13 +690,19 @@ function parseVoice(){
 /* ============ AI 调用（BYOK） ============ */
 function callAI(system,userText,imageB64){
   var cfg=DB.ai;
+  if(!cfg.key) return Promise.reject(new Error("未配置 API 密钥"));
   if(cfg.provider==="gemini"){
-    var url="https://generativelanguage.googleapis.com/v1beta/models/"+encodeURIComponent(cfg.model)+":generateContent?key="+encodeURIComponent(cfg.key);
-    var parts=[]; if(userText)parts.push({text:userText}); if(imageB64)parts.push({inline_data:{mime_type:"image/jpeg",data:imageB64.split(",")[1]||imageB64}});
+    var url="https://generativelanguage.googleapis.com/v1beta/models/"+encodeURIComponent(cfg.model||"gemini-2.0-flash")+":generateContent?key="+encodeURIComponent(cfg.key);
+    var parts=[];
+    if(userText)parts.push({text:userText});
+    if(imageB64)parts.push({inline_data:{mime_type:"image/jpeg",data:String(imageB64).split(",")[1]||imageB64}});
     return fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({systemInstruction:{parts:[{text:system}]},contents:[{parts:parts}]})})
-      .then(function(r){return r.json();}).then(function(j){
-        if(j.error) throw new Error(j.error.message||"Gemini 错误");
-        var t=(j.candidates&&j.candidates[0]&&j.candidates[0].content&&j.candidates[0].content.parts||[]).map(function(p){return p.text||"";}).join("");
+      .then(function(r){ return r.json().then(function(j){ if(!r.ok||j.error) throw new Error((j.error&&j.error.message)||("HTTP "+r.status)); return j; }); })
+      .then(function(j){
+        var cs=(j.candidates&&j.candidates[0])||{};
+        var ps=(cs.content&&cs.content.parts)||[];
+        var t=ps.map(function(p){return p.text||"";}).join("");
+        if(!t) throw new Error("模型未返回内容，请确认该模型支持图片输入");
         return t;
       });
   } else {
@@ -596,13 +712,14 @@ function callAI(system,userText,imageB64){
         {role:"system",content:system},
         {role:"user",content:imageB64?[{type:"text",text:userText},{type:"image_url",image_url:{url:imageB64}}]:userText}
       ]})})
-      .then(function(r){return r.json();}).then(function(j){ if(j.error)throw new Error(j.error.message); return j.choices[0].message.content; });
+      .then(function(r){ return r.json().then(function(j){ if(!r.ok||j.error) throw new Error((j.error&&j.error.message)||("HTTP "+r.status)); return j; }); })
+      .then(function(j){ var c=j.choices&&j.choices[0]&&j.choices[0].message; if(!c) throw new Error("模型未返回内容"); return c.content||""; });
   }
 }
 function extractJSON(txt){
   if(!txt) return null;
   var s=txt.indexOf("["), e=txt.lastIndexOf("]");
-  if(s>=0&&e>s){ try{ return JSON.parse(txt.slice(s,e+1)); }catch(_){} }
+  if(s>=0&&e>s){ try{ var a=JSON.parse(txt.slice(s,e+1)); if(Array.isArray(a)) return a; }catch(_){} }
   s=txt.indexOf("{"), e=txt.lastIndexOf("}");
   if(s>=0&&e>s){ try{ var o=JSON.parse(txt.slice(s,e+1)); return o.items||o.foods||[o]; }catch(_){} }
   return null;
@@ -611,40 +728,53 @@ function extractJSON(txt){
 /* ============ 运动 / Apple Health ============ */
 function saveManualExercise(){
   var d=getDay();
-  d.exercise.steps=parseInt(document.getElementById("mSteps").value||0)||0;
-  d.exercise.burn=parseInt(document.getElementById("mBurn").value||0)||0;
-  d.exercise.active=parseInt(document.getElementById("mActive").value||0)||0;
+  d.exercise.steps=Math.max(0,Math.round(num(document.getElementById("mSteps").value,0)));
+  d.exercise.burn =Math.max(0,Math.round(num(document.getElementById("mBurn").value,0)));
+  d.exercise.active=Math.max(0,Math.round(num(document.getElementById("mActive").value,0)));
   d.exercise.source="manual";
   save(); renderToday(); renderTrend(); toast("运动数据已保存");
 }
+function setHealthStatus(t){ var el=document.getElementById("healthStatus"); if(el) el.textContent=t; }
+function toggleAutoSync(el){
+  DB.settings.autoSync=!!el.checked; save();
+  if(DB.settings.autoSync && DB.settings.healthOn) pullHealth();
+}
 function connectHealth(el){
-  var on=el.checked; DB.settings.healthOn=on; save();
+  var on=!!el.checked;
+  DB.settings.healthOn=on; save();
   var st=document.getElementById("healthStatus");
   if(on){
     st.textContent="健康同步状态：请求授权中…";
-    if(window.Health && window.Health.requestAuthorization){
-      var types=["stepCount","activeEnergyBurned","appleExerciseTime"];
-      window.Health.requestAuthorization(types).then(function(ok){
-        if(ok){ st.textContent="健康同步状态：已连接"; pullHealth(); }
-        else { st.textContent="健康同步状态：授权被拒绝"; el.checked=false; DB.settings.healthOn=false; save(); }
-      })["catch"](function(e){ st.textContent="健康同步状态：当前浏览器不支持 Web Health API，请用手动录入或 PWA/原生壳"; });
+    if(window.Health && typeof window.Health.requestAuthorization==="function"){
+      Promise.resolve(window.Health.requestAuthorization(["stepCount","activeEnergyBurned","appleExerciseTime"]))
+        .then(function(ok){
+          if(ok){ st.textContent="健康同步状态：已连接"; pullHealth(); }
+          else { el.checked=false; DB.settings.healthOn=false; save(); st.textContent="健康同步状态：授权被拒绝，可先用手动录入"; }
+        })["catch"](function(){
+          el.checked=false; DB.settings.healthOn=false; save();
+          st.textContent="健康同步状态：当前浏览器不支持 Web Health API，请用手动录入或 PWA/原生壳";
+        });
     } else {
+      el.checked=false; DB.settings.healthOn=false; save();
       st.textContent="健康同步状态：当前网页不支持 Web Health API（需 iOS 支持版本 + PWA/原生壳），可先用手动录入";
     }
   } else { st.textContent="健康同步状态：未连接（可先用上方手动录入）"; }
 }
 function pullHealth(){
-  if(!window.Health || !DB.settings.autoSync) return;
-  var todayStr=new Date().toISOString().slice(0,10);
+  if(!window.Health || typeof window.Health.query!=="function") return;
+  if(!DB.settings.autoSync) return;
+  var ds=today();
   var d=getDay();
   Promise.all([
-    window.Health.query({type:"stepCount",startDate:todayStr,endDate:todayStr,unit:"count"})["catch"](function(){return null;}),
-    window.Health.query({type:"activeEnergyBurned",startDate:todayStr,endDate:todayStr,unit:"kcal"})["catch"](function(){return null;})
+    Promise.resolve(window.Health.query({type:"stepCount",startDate:ds,endDate:ds,unit:"count"}))["catch"](function(){return null;}),
+    Promise.resolve(window.Health.query({type:"activeEnergyBurned",startDate:ds,endDate:ds,unit:"kcal"}))["catch"](function(){return null;})
   ]).then(function(res){
     if(res[0]&&res[0].value!=null){ d.exercise.steps=Math.round(res[0].value); d.exercise.source="health"; }
-    if(res[1]&&res[1].value!=null){ d.exercise.burn=Math.round(res[1].value); d.exercise.source="health"; }
+    if(res[1]&&res[1].value!=null){ d.exercise.burn =Math.round(res[1].value); d.exercise.source="health"; }
     save(); fillExerciseInputs(); renderToday(); renderTrend();
-    document.getElementById("healthStatus").textContent="健康同步状态：已连接，最近同步 "+(new Date()).toLocaleTimeString().slice(0,5)+(d.exercise.source==="health"?"（自动）":"（无数据）");
+    var t=new Date();
+    var msg="健康同步状态：已连接，最近同步 "+t.getHours()+":"+String(t.getMinutes()).padStart(2,"0")+(d.exercise.source==="health"?"（自动）":"（无数据）");
+    setHealthStatus(msg);
   });
 }
 function fillExerciseInputs(){
@@ -659,27 +789,28 @@ function lastDays(n){
   var arr=[]; for(var i=n-1;i>=0;i--){ var d=new Date(); d.setDate(d.getDate()-i); arr.push(dayKey(d)); } return arr;
 }
 function renderTrend(){
-  var n=parseInt(document.getElementById("trendRange").value)||7;
+  var sel=document.getElementById("trendRange");
+  var n=parseInt((sel&&sel.value)||"7",10)||7;
   var keys=lastDays(n);
-  var data=keys.map(function(k){ var t=dayTotals(k); var burn=(DB.days[k]&&DB.days[k].exercise&&DB.days[k].exercise.burn)||0;
+  var data=keys.map(function(k){ var t=dayTotals(k); var burn=Math.round(num(exerciseOf(k).burn,0));
     return {k:k,intake:Math.round(t.kcal),burn:burn,net:Math.round(t.kcal)-burn,c:t.c,p:t.p,f:t.f}; });
   drawMultiLine("trendCanvas",data,[
     {key:"net",color:"#07c160"},{key:"c",color:"#4a90d9",mul:4},{key:"p",color:"#e8683c",mul:4},{key:"f",color:"#e8b93c",mul:9}
   ],targetKcal());
-  var stepData=keys.map(function(k){ return {k:k,v:(DB.days[k]&&DB.days[k].exercise&&DB.days[k].exercise.steps)||0}; });
+  var stepData=keys.map(function(k){ return {k:k,v:Math.round(num(exerciseOf(k).steps,0))}; });
   drawBars("stepCanvas",stepData,"#07c160");
 }
 function drawMultiLine(id,data,series,refLine){
-  var cv=document.getElementById(id), ctx=cv.getContext("2d");
+  var cv=document.getElementById(id); if(!cv||!cv.getContext) return;
+  var ctx=cv.getContext("2d"); if(!ctx) return;
   var W=cv.width=420,H=cv.height=180,pad=24;
   ctx.clearRect(0,0,W,H);
-  var max=refLine||1;
+  var max=num(refLine,0)||1;
   data.forEach(function(d){ series.forEach(function(s){ var v=(d[s.key]||0)*(s.mul||1); if(v>max)max=v; }); });
   max=Math.ceil(max/100)*100||100;
-  // ref
   var ry=H-pad-(refLine/max)*(H-pad*2);
   ctx.strokeStyle="#e5484d"; ctx.setLineDash([4,4]); ctx.beginPath(); ctx.moveTo(pad,ry); ctx.lineTo(W-pad,ry); ctx.stroke(); ctx.setLineDash([]);
-  ctx.fillStyle="#e5484d"; ctx.font="10px sans-serif"; ctx.fillText("目标"+refLine,pad,ry-3);
+  ctx.fillStyle="#e5484d"; ctx.font="10px sans-serif"; ctx.fillText("目标"+refLine,pad,Math.max(10,ry-3));
   var n=data.length, dx=(W-pad*2)/Math.max(1,n-1);
   series.forEach(function(s){
     ctx.strokeStyle=s.color; ctx.lineWidth=2; ctx.beginPath();
@@ -693,11 +824,12 @@ function drawMultiLine(id,data,series,refLine){
   data.forEach(function(d,i){ if(n<=8||i%5===0){ ctx.fillText(d.k.slice(5),pad+i*dx-8,H-6); } });
 }
 function drawBars(id,data,color){
-  var cv=document.getElementById(id), ctx=cv.getContext("2d");
+  var cv=document.getElementById(id); if(!cv||!cv.getContext) return;
+  var ctx=cv.getContext("2d"); if(!ctx) return;
   var W=cv.width=420,H=cv.height=140,pad=24;
   ctx.clearRect(0,0,W,H);
   var max=1; data.forEach(function(d){ if(d.v>max)max=d.v; }); max=Math.ceil(max/1000)*1000||1000;
-  var n=data.length, bw=(W-pad*2)/n*0.6, gap=(W-pad*2)/n;
+  var n=data.length, bw=(W-pad*2)/Math.max(1,n)*0.6, gap=(W-pad*2)/Math.max(1,n);
   data.forEach(function(d,i){
     var h=(d.v/max)*(H-pad*1.5), x=pad+i*gap+ (gap-bw)/2, y=H-pad-h;
     ctx.fillStyle=color; ctx.fillRect(x,y,bw,h);
@@ -709,22 +841,31 @@ function drawBars(id,data,color){
 function saveProfile(){
   var p=DB.profile;
   p.gender=document.getElementById("fGender").value;
-  p.age=parseInt(document.getElementById("fAge").value)||30;
-  p.height=parseInt(document.getElementById("fHeight").value)||170;
-  p.weight=parseFloat(document.getElementById("fWeight").value)||65;
-  p.act=parseFloat(document.getElementById("fAct").value)||1.375;
-  p.goal=parseFloat(document.getElementById("fGoal").value)||0;
+  p.age=Math.max(10,Math.min(100,Math.round(num(document.getElementById("fAge").value,30))));
+  p.height=Math.max(120,Math.min(220,Math.round(num(document.getElementById("fHeight").value,170))));
+  p.weight=Math.max(30,Math.min(200,num(document.getElementById("fWeight").value,65)));
+  p.act=num(document.getElementById("fAct").value,1.375);
+  p.goal=num(document.getElementById("fGoal").value,0);
+  document.getElementById("fAge").value=p.age;
+  document.getElementById("fHeight").value=p.height;
+  document.getElementById("fWeight").value=p.weight;
   save(); renderToday(); renderTrend(); toast("目标已更新："+targetKcal()+" kcal");
 }
 function saveAI(){
   DB.ai.provider=document.getElementById("aiProvider").value;
-  DB.ai.key=document.getElementById("aiKey").value.trim();
-  DB.ai.model=document.getElementById("aiModel").value.trim()||"gemini-2.0-flash";
+  DB.ai.key=(document.getElementById("aiKey").value||"").trim();
+  DB.ai.model=(document.getElementById("aiModel").value||"").trim()||(DB.ai.provider==="gemini"?"gemini-2.0-flash":"gpt-4o-mini");
+  document.getElementById("aiModel").value=DB.ai.model;
   save(); toast("AI 设置已保存");
 }
 function exportData(){
-  var blob=new Blob([JSON.stringify(DB,null,2)],{type:"application/json"});
-  var a=document.createElement("a"); a.href=URL.createObjectURL(blob); a.download="饮食记录_"+today()+".json"; a.click();
+  try{
+    var blob=new Blob([JSON.stringify(DB,null,2)],{type:"application/json"});
+    var url=URL.createObjectURL(blob);
+    var a=document.createElement("a"); a.href=url; a.download="饮食记录_"+today()+".json";
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    setTimeout(function(){ URL.revokeObjectURL(url); },1500);
+  }catch(e){ toast("导出失败，请用 Safari 打开"); }
 }
 function clearAll(){
   if(confirm("确定清空所有饮食与运动记录？")){ localStorage.removeItem(LS_KEY); DB=load(); init(); toast("已清空"); }
@@ -755,10 +896,22 @@ function fillAI(){
   document.getElementById("aiKey").value=DB.ai.key;
   document.getElementById("aiModel").value=DB.ai.model;
   document.getElementById("healthToggle").checked=DB.settings.healthOn;
-  document.getElementById("healthStatus").textContent=DB.settings.healthOn?"健康同步状态：已连接（打开页面自动拉取）":"健康同步状态：未连接（可先用上方手动录入）";
+  document.getElementById("autoSync").checked=!!DB.settings.autoSync;
+  var supported = !!(window.Health && typeof window.Health.requestAuthorization==="function");
+  document.getElementById("healthStatus").textContent = DB.settings.healthOn
+    ? (supported?"健康同步状态：已连接（打开页面自动拉取）":"健康同步状态：当前环境不支持自动同步，请用手动录入")
+    : "健康同步状态：未连接（可先用上方手动录入）";
 }
-function showModal(html){ document.getElementById("modalBox").innerHTML=html; document.getElementById("modalMask").classList.add("on"); }
-function closeModal(){ stopScan(); document.getElementById("modalMask").classList.remove("on"); }
+function showModal(html){
+  stopScanTracks();
+  document.getElementById("modalBox").innerHTML=html;
+  document.getElementById("modalMask").classList.add("on");
+}
+function closeModal(){
+  stopScanTracks();
+  document.getElementById("modalMask").classList.remove("on");
+  document.getElementById("modalBox").innerHTML="";
+}
 function toast(msg){ var t=document.getElementById("toast"); t.textContent=msg; t.classList.add("on"); clearTimeout(t._t); t._t=setTimeout(function(){t.classList.remove("on");},1800); }
 function escapeHtml(s){ return String(s||"").replace(/[&<>"']/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];}); }
 
